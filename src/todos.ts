@@ -13,7 +13,7 @@ function guidOf(task: string): string {
 }
 
 // The field holds "conversation title｜conversation id".
-const holder = (session: string | null): string | null => session ? session.slice(session.lastIndexOf('｜') + 1).trim() : null
+export const holder = (session: string | null): string | null => session ? session.slice(session.lastIndexOf('｜') + 1).trim() : null
 
 // The innermost folder of a project's path that has a list: a conversation opened in a subfolder still finds it.
 export function folderOf(project: string, config: Config): string | null {
@@ -26,6 +26,17 @@ function dueText(due: Json | undefined): string | null {
   if (!at) return null
   const text = new Date(at + 8 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
   return due?.is_all_day ? text.slice(0, 10) : text
+}
+
+// When a task was completed, 0 while it is open.
+const finished = (task: Json): number => Number(task.completed_at ?? 0) || 0
+
+// Every call is a lark-cli process: a few at a time.
+async function each<T>(items: readonly T[], act: (item: T) => Promise<void>): Promise<void> {
+  const waiting = [...items]
+  await Promise.all(Array.from({ length: 8 }, async () => {
+    for (let item = waiting.shift(); item !== undefined; item = waiting.shift()) await act(item)
+  }))
 }
 
 export function todos(run: Lark, config: Config, signal: AbortSignal) {
@@ -41,30 +52,36 @@ export function todos(run: Lark, config: Config, signal: AbortSignal) {
     const session = ((task.custom_fields ?? []) as Json[]).find((field) => field.guid === config.session_field)?.text_value
     return {
       guid, title: String(task.summary ?? ''), where, session: session ? String(session) : null, due: dueText(task.due),
-      done: !['', '0', undefined, null].includes(task.completed_at), url: task.url as string | undefined,
+      done: finished(task) > 0, completedAt: finished(task) || null, url: task.url as string | undefined,
       description: String(task.description ?? '').replaceAll('\\n', '\n')
     }
   }
   const brief = async (guid: string) => { const { description: _, ...rest } = await view(guid); return rest }
 
+  const collect = async (lists: Config['lists'][string][], completed: boolean, since = 0) => {
+    const found = new Set<string>()
+    await each(lists, async (list) => {
+      let token: string | undefined
+      do {
+        const page = await lark('task', 'tasklists', 'tasks', '--params', JSON.stringify({ tasklist_guid: list.guid, completed, page_size: 100, ...(token ? { page_token: token } : {}) }))
+        for (const item of (page.items ?? []) as Json[]) if (!completed || finished(item) >= since) found.add(String(item.guid))
+        token = page.has_more && page.page_token !== token ? String(page.page_token) : undefined
+      } while (token)
+    })
+    const tasks: Awaited<ReturnType<typeof brief>>[] = []
+    await each([...found], async (guid) => { tasks.push(await brief(guid)) })
+    return tasks
+  }
+
   return {
+    get: (task: string) => brief(guidOf(task)),
+    async recent(since: number) {
+      return (await collect(Object.values(config.lists), true, since)).sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))
+    },
     async list(project: string | null) {
       const folder = project === null ? null : folderOf(project, config)
       const lists = Object.entries(config.lists).filter(([name, list]) => project === null || name === INBOX || (folder !== null && list.folder === folder))
-      const found = new Set<string>()
-      for (const [, list] of lists) {
-        let token: string | undefined
-        do {
-          const page = await lark('task', 'tasklists', 'tasks', '--params', JSON.stringify({ tasklist_guid: list.guid, completed: false, page_size: 100, ...(token ? { page_token: token } : {}) }))
-          for (const item of (page.items ?? []) as Json[]) found.add(String(item.guid))
-          token = page.has_more && page.page_token !== token ? String(page.page_token) : undefined
-        } while (token)
-      }
-      const waiting = [...found]
-      const tasks: Awaited<ReturnType<typeof brief>>[] = []
-      await Promise.all(Array.from({ length: 5 }, async () => {
-        for (let guid = waiting.shift(); guid; guid = waiting.shift()) tasks.push(await brief(guid))
-      }))
+      const tasks = await collect(lists.map(([, list]) => list), false)
       tasks.sort((a, b) => (a.due ?? '9').localeCompare(b.due ?? '9') || a.title.localeCompare(b.title))
       return { ...(project !== null && folder === null ? { note: `这个项目没有对应的清单，只列「${INBOX}」` } : {}), tasks }
     },

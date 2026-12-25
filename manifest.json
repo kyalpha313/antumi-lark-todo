@@ -1,8 +1,8 @@
 {
   "id": "kyalpha313.lark-todo",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "name": "飞书待办",
-  "description": "领取和推进飞书任务里的待办，会话名随进度更新。用本机已登录的 lark-cli 读写飞书任务。",
+  "description": "在一个页面里看所有项目的飞书待办，一键领取并开工，会话名随进度更新。用本机已登录的 lark-cli 读写飞书任务。",
   "engines": {
     "antumi": ">=0.23.4 <1.0.0"
   },
@@ -165,6 +165,43 @@
           ]
         }
       }
+    ],
+    "pages": [
+      {
+        "id": "todos",
+        "label": "飞书待办",
+        "entry": "page/index.html",
+        "icon": {
+          "path": "M20.2 3.63a1 1 0 0 0-1.415 0L6.05 16.367a1 1 0 0 0 0 1.414l2.828 2.829a1 1 0 0 0 1.414 0L23.028 7.873a1 1 0 0 0 0-1.414l-2.829-2.828ZM4.636 7.88a1 1 0 0 0-1.414 0L.393 10.71a1 1 0 0 0 0 1.413l2.829 2.829a1 1 0 0 0 1.414 0l2.829-2.829a1 1 0 0 0 0-1.414L4.636 7.881Z",
+          "fill": true
+        }
+      }
+    ],
+    "schedules": [
+      {
+        "id": "archive",
+        "every": 360
+      }
+    ],
+    "settings": [
+      {
+        "key": "agent",
+        "type": "select",
+        "label": "领取后由谁来做",
+        "required": true,
+        "default": "claude",
+        "options": [
+          {
+            "value": "claude",
+            "label": "Claude Code"
+          },
+          {
+            "value": "codex",
+            "label": "Codex"
+          }
+        ],
+        "hint": "在待办页点「领取」时，用它新建会话。"
+      }
     ]
   },
   "entry": {
@@ -175,11 +212,19 @@
     "antumi": [
       {
         "scope": "conversations:read",
-        "why": "确认是哪个会话、在哪个项目里领取"
+        "why": "确认是哪个会话领取了待办，显示它是否在等你回复"
+      },
+      {
+        "scope": "conversations:send",
+        "why": "点「领取」时新建会话，并让智能体开工"
       },
       {
         "scope": "conversations:manage",
-        "why": "按进度给当前会话改名；不归档，也不中断会话"
+        "why": "按进度给会话改名；待办完成满 7 天后归档会话；不中断会话"
+      },
+      {
+        "scope": "notify",
+        "why": "领取或点「打开会话」时发通知，点通知跳到会话"
       }
     ],
     "network": [],

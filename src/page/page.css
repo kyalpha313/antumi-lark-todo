@@ -1,0 +1,26 @@
+/* The SDK sets the app's colours and fonts on the root element; use them, not fixed colours. */
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--font, system-ui); }
+main { max-width: 860px; margin: 0 auto; padding: 32px 24px 48px; }
+h1 { margin: 0; font-size: 20px; font-weight: 600; }
+h2 { margin: 28px 0 0; font-size: 15px; font-weight: 600; }
+h3 { margin: 12px 0 0; color: var(--text-muted); font-size: 12px; font-weight: 500; }
+ul { margin: 0; padding: 0; list-style: none; }
+p { margin: 16px 0 0; }
+.head, .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.head { justify-content: space-between; gap: 12px; }
+button { padding: 4px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); background: transparent; color: var(--text); font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer; }
+button:hover:enabled { background: var(--fill); }
+button:disabled { opacity: .5; cursor: default; }
+button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+button[aria-pressed='true'] { background: var(--fill-2); font-weight: 600; }
+.row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.main { flex: 1; min-width: 0; }
+.name { display: block; max-width: 100%; padding: 0; border: 0; border-radius: 2px; overflow-wrap: anywhere; font-size: 14px; text-align: left; white-space: normal; }
+.name:hover:enabled { background: none; text-decoration: underline; }
+.sub, .muted { color: var(--text-muted); }
+.sub { font-size: 12px; }
+.stage { flex: none; width: 72px; font-size: 13px; }
+.action { flex: none; width: 84px; text-align: right; }
+.late, .waiting { color: var(--warning); }
+@media (max-width: 480px) { .row { flex-wrap: wrap; } .main { flex-basis: 100%; } .action { margin-left: auto; } }

@@ -9,7 +9,7 @@ export type Lark = (args: string[], signal: AbortSignal) => Promise<Json>
 export type Config = {
   profile: string
   session_field: string
-  lists: Record<string, { guid: string; folder: string | null; sections: Record<string, string> }>
+  lists: Record<string, { guid: string; folder: string | null; path?: string; sections: Record<string, string> }>
 }
 
 const CONFIG = path.join(homedir(), '.config', 'todo-flow', 'config.json')

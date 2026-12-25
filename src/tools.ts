@@ -1,5 +1,6 @@
 import { PluginError, type PluginCallFields } from '@antumi/plugin-sdk'
 import { readConfig, runLark, type Config, type Lark } from './lark.js'
+import { finishedKey } from './archive.js'
 import { todos, type Stage } from './todos.js'
 
 type Args = Record<string, unknown>
@@ -21,6 +22,8 @@ export function createTools(lark: Lark = runLark, config: () => Promise<Config> 
     const id = context.conversationId
     if (!id) throw new PluginError('只能在 Antumi 会话里使用')
     const title = (await (await open(context)).stage(required(args, 'task'), id, to, text)).slice(0, 200)
+    // The schedule in archive.ts puts the conversation away a week from now.
+    if (to === '已完成') await context.host.storage.set(finishedKey(id), Date.now()).catch(() => undefined)
     let failed: string | null = null
     try {
       const renamed = await context.host.call('conversations.rename', { id, title })
