@@ -1,24 +1,15 @@
 {
   "id": "kyalpha313.lark-todo",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "name": "飞书待办",
-  "description": "领取和推进飞书任务里的待办，会话名随进度更新。飞书读写经 SSH 在你自己的主机上完成。",
+  "description": "领取和推进飞书任务里的待办，会话名随进度更新。用本机已登录的 lark-cli 读写飞书任务。",
   "engines": {
     "antumi": ">=0.23.4 <1.0.0"
   },
   "icon": {
-    "path": "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm3 9 3 3 5-6"
+    "file": "icon.svg"
   },
   "contributes": {
-    "settings": [
-      {
-        "key": "sshTarget",
-        "type": "text",
-        "label": "SSH 主机",
-        "hint": "写成 用户@主机:端口，端口是 22 时可省略。用本机 SSH 密钥登录，主机上要有 ~/todo-flow/tasks.py。",
-        "required": true
-      }
-    ],
     "tools": [
       {
         "name": "list_todos",
@@ -50,28 +41,6 @@
           },
           "required": [
             "task"
-          ]
-        },
-        "readOnly": true
-      },
-      {
-        "name": "read_minutes",
-        "title": "读取妙记",
-        "description": "读取飞书妙记的摘要、待办、章节和逐字稿。内容长时分页返回。",
-        "inputSchema": {
-          "type": "object",
-          "properties": {
-            "url": {
-              "type": "string",
-              "description": "妙记链接"
-            },
-            "page": {
-              "type": "integer",
-              "description": "第几页，从 1 开始"
-            }
-          },
-          "required": [
-            "url"
           ]
         },
         "readOnly": true
@@ -214,9 +183,14 @@
       }
     ],
     "network": [],
-    "files": [],
+    "files": [
+      {
+        "path": "~/.config/todo-flow/config.json",
+        "mode": "read"
+      }
+    ],
     "processes": [
-      "ssh"
+      "lark-cli"
     ]
   },
   "env": [
