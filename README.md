@@ -17,7 +17,8 @@ Antumi 插件：领取和推进飞书任务里的待办，会话名随进度更�
 
 - `npm ci && npm run check`：类型、测试、打包到 `dist/plugin/`。
 - 改了 `remote/tasks.py`，要同时部署到主机。
-- 安装：Antumi“设置 → 插件”从本地目录安装 `dist/plugin/`，再填 SSH 主机。
+- 安装：Antumi“设置 → 插件”填 `kyalpha313/antumi-lark-todo`，装好后在插件设置里填 SSH 主机。
+- 发布：改 `package.json` 和 `manifest.json` 的版本号，`npm run check`，再把 `dist/` 里的 ZIP 发成 GitHub Release（标签 `vX.Y.Z`）。Antumi 只认正式 Release 里的 ZIP，没有 Release 就装不上。
 
 ## 下一阶段
 
