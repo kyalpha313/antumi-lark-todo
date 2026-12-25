@@ -1,0 +1,225 @@
+{
+  "id": "kyalpha313.lark-todo",
+  "version": "0.1.0",
+  "name": "飞书待办",
+  "description": "领取和推进飞书任务里的待办，会话名随进度更新。飞书读写经 SSH 在你自己的主机上完成。",
+  "engines": {
+    "antumi": ">=0.23.4 <1.0.0"
+  },
+  "icon": {
+    "path": "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm3 9 3 3 5-6"
+  },
+  "contributes": {
+    "settings": [
+      {
+        "key": "sshTarget",
+        "type": "text",
+        "label": "SSH 主机",
+        "hint": "写成 用户@主机:端口，端口是 22 时可省略。用本机 SSH 密钥登录，主机上要有 ~/todo-flow/tasks.py。",
+        "required": true
+      }
+    ],
+    "tools": [
+      {
+        "name": "list_todos",
+        "title": "列出待办",
+        "description": "列出当前项目和「其他任务」清单里未完成的飞书待办，含分组、截止时间和领取情况。用户说“领取待办”或问有什么待办时使用。列出后由用户选，不要自己挑。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "all": {
+              "type": "boolean",
+              "description": "true 时列出所有项目的待办"
+            }
+          },
+          "required": []
+        },
+        "readOnly": true
+      },
+      {
+        "name": "read_todo",
+        "title": "读取待办",
+        "description": "读取一条飞书待办的正文、归属、领取情况和评论。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "description": "飞书任务链接或 GUID"
+            }
+          },
+          "required": [
+            "task"
+          ]
+        },
+        "readOnly": true
+      },
+      {
+        "name": "read_minutes",
+        "title": "读取妙记",
+        "description": "读取飞书妙记的摘要、待办、章节和逐字稿。内容长时分页返回。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "妙记链接"
+            },
+            "page": {
+              "type": "integer",
+              "description": "第几页，从 1 开始"
+            }
+          },
+          "required": [
+            "url"
+          ]
+        },
+        "readOnly": true
+      },
+      {
+        "name": "claim_todo",
+        "title": "领取待办",
+        "description": "当前会话领取一条飞书待办，会话改名为“[进行中] 标题”并写回飞书。用户选定后再用。已提交验收、用户要求修改时，再调用一次即可退回进行中。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "description": "飞书任务链接或 GUID"
+            }
+          },
+          "required": [
+            "task"
+          ]
+        }
+      },
+      {
+        "name": "submit_todo",
+        "title": "提交验收",
+        "description": "成果自查完后提交给用户验收：在飞书写评论，会话改名为“[待验收] 标题”。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "description": "飞书任务链接或 GUID"
+            },
+            "summary": {
+              "type": "string",
+              "description": "成果位置、逐条自查结果、没做或没核实的部分"
+            }
+          },
+          "required": [
+            "task",
+            "summary"
+          ]
+        }
+      },
+      {
+        "name": "finish_todo",
+        "title": "完成待办",
+        "description": "把飞书待办标为完成，会话改名为“[已完成] 标题”。只有用户明确说验收通过才能用。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "description": "飞书任务链接或 GUID"
+            }
+          },
+          "required": [
+            "task"
+          ]
+        }
+      },
+      {
+        "name": "release_todo",
+        "title": "放弃领取",
+        "description": "清空领取信息，让别的会话可以领取。只在用户要求时使用。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "description": "飞书任务链接或 GUID"
+            }
+          },
+          "required": [
+            "task"
+          ]
+        }
+      },
+      {
+        "name": "comment_todo",
+        "title": "写待办评论",
+        "description": "在飞书待办里写一条评论。只用于受阻等重要节点，提交验收用 submit_todo。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "description": "飞书任务链接或 GUID"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "task",
+            "text"
+          ]
+        }
+      },
+      {
+        "name": "move_todo",
+        "title": "移动待办",
+        "description": "把飞书待办移到另一个清单或分组。先得到用户同意。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "description": "飞书任务链接或 GUID"
+            },
+            "list": {
+              "type": "string",
+              "description": "清单名"
+            },
+            "group": {
+              "type": "string",
+              "description": "分组名"
+            }
+          },
+          "required": [
+            "task",
+            "list"
+          ]
+        }
+      }
+    ]
+  },
+  "entry": {
+    "runtime": "node",
+    "main": "main.mjs"
+  },
+  "access": {
+    "antumi": [
+      {
+        "scope": "conversations:read",
+        "why": "确认是哪个会话、在哪个项目里领取"
+      },
+      {
+        "scope": "conversations:manage",
+        "why": "按进度给当前会话改名；不归档，也不中断会话"
+      }
+    ],
+    "network": [],
+    "files": [],
+    "processes": [
+      "ssh"
+    ]
+  },
+  "env": [
+    "HOME"
+  ]
+}
