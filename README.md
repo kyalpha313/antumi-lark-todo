@@ -59,3 +59,7 @@ Antumi 插件：在一个页面里看所有项目的飞书待办，一键领取�
 运行 `npm ci`、`npm run check`（类型、测试、打包），产物在 `dist/`。测试全部使用合成数据，不连接飞书。
 
 版本说明使用 [Release Notes 模板](.github/RELEASE_TEMPLATE.md)，存档在 `docs/releases/`，每个 Release 附上对应版本的 ZIP。
+
+## 参与贡献
+
+[反馈问题或提建议](https://github.com/kyalpha313/antumi-lark-todo/issues/new/choose) · [贡献与发布指南](CONTRIBUTING.md) · [更新记录](CHANGELOG.md) · [私密报告安全问题](SECURITY.md)
