@@ -24,3 +24,30 @@ button[aria-pressed='true'] { background: var(--fill-2); font-weight: 600; }
 .action { flex: none; width: 84px; text-align: right; }
 .late, .waiting { color: var(--warning); }
 @media (max-width: 480px) { .row { flex-wrap: wrap; } .main { flex-basis: 100%; } .action { margin-left: auto; } }
+[hidden] { display: none !important; }
+.action { display: flex; align-items: center; justify-content: flex-end; gap: 4px; flex-wrap: wrap; width: auto; max-width: 55%; }
+.name { display: inline; }
+.number { margin-right: 8px; color: var(--text-muted); }
+.main .bare { margin-right: 6px; }
+.bare { border-color: transparent; color: var(--text-muted); padding-inline: 5px; }
+.children { margin-left: 12px; padding-left: 12px; border-left: 1px solid var(--border); }
+.children > .sub { padding: 10px 0; }
+.notice { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 0; }
+dialog { box-sizing: border-box; width: min(590px, calc(100% - 20px)); max-height: 92vh; padding: 18px; border: 1px solid var(--border); border-radius: 12px; margin: auto; color: var(--text); background: var(--bg); }
+dialog::backdrop { background: rgb(0 0 0 / .35); }
+dialog h2 { margin: 0 0 14px; }
+dialog p { margin: 6px 0; overflow-wrap: anywhere; }
+dialog .foot { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; margin-top: 12px; }
+.dialog-body { min-width: 0; }
+.form { display: grid; gap: 8px; }
+.field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: center; overflow-wrap: anywhere; }
+.field:has(input[type='checkbox']) { grid-template-columns: minmax(0, 1fr) auto; }
+.field select, .field input { max-width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--border); padding: 4px; border-radius: 4px; font: inherit; }
+.directory { padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.directory h3 { font-size: 14px; margin: 5px 0; color: var(--text); }
+.directory label + label { margin-top: 5px; }
+nav { margin-bottom: 12px; }
+.task-title, .primary { font-weight: 600; }
+.primary { background: var(--fill-2); }
+@media (max-width: 480px) { main { padding: 16px 10px; } .row { gap: 4px; } .action { max-width: 78%; } dialog { padding: 12px; } }
+.field textarea { width: 100%; padding: 6px; resize: vertical; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; font: inherit; }

@@ -22,11 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 USER = {"login": "alice", "id": 10, "type": "User"}
 OTHER = {"login": "bob", "id": 11, "type": "User"}
 DATE = "2026-01-01T00:00:00Z"
+NOW = datetime(2026, 1, 2, tzinfo=timezone.utc)
+SHA = "a" * 40
 
 
 def item(number):
     return {"number": number, "labels": [{"name": "custom"}], "title": "[缺陷] 页面空白",
-            "assignees": [], "state": "open"}
+            "assignees": [], "state": "open", "created_at": DATE}
 
 
 class Fake(GitHub):
@@ -36,18 +38,23 @@ class Fake(GitHub):
         self.history = []
         self.writes = []
         self.other_open_prs = []
+        self.commits = {}
         self.pr = dict(number=4, title="[缺陷] 修复页面", body="Refs #1", commits=1,
-                       head=dict(sha="abc", ref="patch"), base=dict(ref="main"), merged=False,
+                       head=dict(sha="abc", ref="patch", repo=dict(full_name="fork/project")),
+                       base=dict(ref="main", repo=dict(full_name=REPO)), labels=[],
+                       merged_at=None, updated_at=DATE, merge_commit_sha=None,
                        state="open", user=USER, author_association="NONE")
 
-    def pr_event(self, action, **changes):
-        return dict(number=4, action=action, pull_request=deepcopy(self.pr), changes=changes)
+    def merge(self, message):
+        self.pr.update(state="closed", merged_at=DATE, merge_commit_sha=SHA)
+        self.commits[SHA] = {"sha": SHA, "message": message}
 
     def pages(self, path, **query):
         if path == "/issues":
-            return list(self.issues.values())
+            return [i for i in self.issues.values() if i["state"] == query["state"]]
         if path == "/pulls":
-            return self.other_open_prs + ([self.pr] if self.pr["state"] == "open" else [])
+            assert query["base"] == "main"
+            return [p for p in [self.pr, *self.other_open_prs] if p["state"] == query["state"]]
         if path.endswith("/comments"):
             return self.comments[int(path.split("/")[2])]
         if path == "/issues/1/events":
@@ -57,8 +64,9 @@ class Fake(GitHub):
         raise AssertionError(path)
 
     def fetch(self, path, method="GET", body=None, binary=False):
-        if path == "/pulls/4":
-            return self.pr
+        if path.startswith("/git/commits/"):
+            assert method == "GET"
+            return self.commits[path.split("/")[-1]]
         if path == "/releases/8":
             return self.release
         if path == "/git/ref/tags/v1.2.3":
@@ -70,7 +78,8 @@ class Fake(GitHub):
             return self.raw
         assert path.startswith("/issues/")
         number = int(path.split("/")[2])
-        issue = self.issues[number]
+        issue = self.issues.get(number) or next(
+            p for p in [self.pr, *self.other_open_prs] if p["number"] == number)
         if method != "GET":
             self.writes.append((method, path))
         if path == f"/issues/{number}" and method in ("GET", "PATCH"):
@@ -137,70 +146,122 @@ class Cooperation(unittest.TestCase):
             self.assertEqual(len(self.api.comments[1]), int(day >= 8))
         self.assertEqual(self.issue["assignees"], [USER])
 
-    def test_review_edit_merge_and_late_events(self):
-        self.command("/take")
-        self.api.issues[4] = item(4)
-        flow.sync_pr(self.api, self.api.pr_event("opened"))
-        self.assertEqual(status(self.issue), "待评审")
-        self.api.pr["body"] = "历史 #1"
-        flow.sync_pr(self.api, self.api.pr_event("edited", body={"from": "Refs #1"}))
-        self.assertEqual(status(self.issue), "进行中")
-        self.api.pr.update(state="closed", merged=True, body="Refs #1\r\nRefs #2")
-        flow.sync_pr(self.api, self.api.pr_event("closed"))
-        flow.update_issue(self.api, self.issue)
-        self.command("/release", date="2026-01-09")
-        for n in (1, 2):
-            self.assertEqual(status(self.api.issues[n]), "待发布")
-            self.assertEqual(self.api.issues[n]["state"], "open")
-        self.assertEqual(self.issue["assignees"], [USER])
-        self.issue["state"] = "closed"
-        flow.sync_pr(self.api, self.api.pr_event("closed"))
-        self.assertEqual(self.issue["state"], "closed")
+    def sync(self):
+        flow.main(self.api, {"schedule": "7,22,37,52 * * * *"}, "schedule", NOW)
 
-    def test_only_merge_snapshot_can_promote(self):
+    def test_fork_review_edit_withdraw_and_reopen(self):
+        self.command("/take")
+        self.sync()
+        self.assertEqual(status(self.issue), "待评审")
+        self.assertEqual(self.api.pr["labels"], [{"name": "bug"}])
+        first = list(self.api.writes)
+        self.sync()
+        self.assertEqual(first, self.api.writes)
+        self.api.pr["body"] = "历史 #1"
+        self.sync()
+        self.assertEqual(status(self.issue), "进行中")
+        self.api.pr["body"] = "Refs #1"
+        self.sync()
+        self.assertEqual(status(self.issue), "待评审")
+        self.api.pr.update(state="closed")
+        self.sync()
+        self.assertEqual(status(self.issue), "进行中")
+        self.assertEqual(self.issue["assignees"], [USER])
+        self.api.pr.update(state="open")
+        self.sync()
+        self.assertEqual(status(self.issue), "待评审")
+
+    def test_merge_uses_commit_not_mutable_body_or_push_text(self):
         self.api.pr.update(author_association="OWNER")
-        delayed = [self.api.pr_event(action) for action in ("opened", "edited", "reopened")]
-        self.api.pr.update(state="closed", merged=True, body="Refs #1\nRefs #2")
-        merged = self.api.pr_event("closed")
+        self.sync()
+        self.api.merge("合入改动\n\nRefs #1\r\nRefs #2\nRefs #1\n提到 #3\nRefs other/repo#3")
         self.api.pr["body"] = "Refs #3"
-        edited = self.api.pr_event("edited", body={"from": merged["pull_request"]["body"]})
-        for event in [edited, *delayed]:
-            flow.sync_pr(self.api, event)
-        self.assertFalse(self.api.writes)
-        flow.sync_pr(self.api, merged)
+        push = {"ref": "refs/heads/main", "head_commit": {"message": "Refs #3"}}
+        flow.main(self.api, push, "push", NOW)
         self.assertEqual([status(self.api.issues[n]) for n in (1, 2, 3)], ["待发布", "待发布", None])
         first = list(self.api.writes)
-        for event in [edited, *delayed, merged]:
-            flow.sync_pr(self.api, event)
+        self.api.pr["body"] = "Refs #3\nRefs #999"
+        self.sync()
+        flow.main(self.api, push, "push", NOW)
+        flow.main(self.api, {"ref": "main"}, "workflow_dispatch", NOW)
         self.assertEqual(first, self.api.writes)
-        self.assertEqual(self.api.issues[3], item(3))
+        self.assertTrue(all(i["state"] == "open" for i in self.api.issues.values()))
+        self.issue["state"] = "closed"
+        self.sync()
+        self.assertEqual(self.issue["state"], "closed")
+
+    def test_untrusted_merge_claims_cannot_promote(self):
+        self.api.pr.update(state="closed", merge_commit_sha=SHA, body="Refs #1")
+        data = {"ref": "refs/heads/main", "artifact": {"merged": True},
+                "pull_request": dict(self.api.pr, merged=True, merged_at=DATE),
+                "commits": [{"id": SHA, "message": "Refs #1"}]}
+        flow.main(self.api, data, "push", NOW)
+        self.api.merge("没有明确关联")
+        self.sync()
+        self.assertFalse(self.api.writes)
+        self.api.merge("Refs #1")
+        flow.main(self.api, dict(data, ref="refs/heads/untrusted"), "push", NOW)
+        self.api.pr["base"]["ref"] = "other"
+        self.sync()
+        self.api.pr["base"] = dict(ref="main", repo=dict(full_name="other/repo"))
+        self.sync()
+        self.assertFalse(self.api.writes)
+
+    def test_bad_merge_sha_is_rejected_before_writes(self):
+        self.api.merge("Refs #1")
+        self.api.commits[SHA]["sha"] = "b" * 40
+        with self.assertRaises(ValueError):
+            self.sync()
+        self.api.pr["merge_commit_sha"] = "../issues/1"
+        with self.assertRaises(ValueError):
+            self.sync()
+        self.assertFalse(self.api.writes)
+
+    def test_delayed_merge_indexing_and_old_refs(self):
+        self.api.pr.update(state="closed")
+        self.sync()
+        self.assertFalse(self.api.writes)
+        self.api.merge("Refs #1\nRefs #2\nRefs #3\nRefs #9999")
+        self.api.issues[2]["created_at"] = "2026-01-02T00:00:00Z"
+        self.api.issues[3]["pull_request"] = {}
+        self.sync()
+        self.assertEqual([status(self.api.issues[n]) for n in (1, 2, 3)], ["待发布", None, None])
+        self.api.pr.update(merged_at="2025-10-01T00:00:00Z")
+        self.api.commits.clear()
+        self.sync()
+        self.assertEqual(status(self.issue), "待发布")
 
     def test_withdrawal_with_another_open_pr(self):
         self.issue["assignees"] = [USER]
-        self.api.issues[4] = item(4)
-        self.api.other_open_prs = [dict(self.api.pr, number=5)]
-        flow.sync_pr(self.api, self.api.pr_event("opened"))
+        self.api.other_open_prs = [deepcopy(dict(self.api.pr, number=5))]
+        self.sync()
         self.api.pr["body"] = "移除关联"
-        flow.sync_pr(self.api, self.api.pr_event("edited", body={"from": "Refs #1"}))
+        self.sync()
         self.assertEqual(status(self.issue), "待评审")
         self.api.pr.update(body="Refs #1", state="closed")
-        flow.sync_pr(self.api, self.api.pr_event("closed"))
+        self.sync()
         self.assertEqual(status(self.issue), "待评审")
+        self.api.other_open_prs.clear()
+        self.sync()
+        self.assertEqual(status(self.issue), "进行中")
 
     def test_unassigned_external_pr_cannot_move_issue(self):
-        self.api.issues[4] = item(4)
-        flow.sync_pr(self.api, self.api.pr_event("opened"))
+        self.api.pr["head"]["ref"] = "dependabot/github_actions/test"
+        self.sync()
         self.assertIsNone(status(self.issue))
+        self.assertEqual(self.api.pr["labels"], [{"name": "bug"}])
         self.assertEqual(flow.refs("Refs #1\n参考 #2\nRefs org/repo#3\nRefs #1"), {1})
 
-    def test_unmerged_withdrawal_keeps_manual_assignment(self):
-        self.issue["assignees"] = [USER]
-        self.api.issues[4] = item(4)
-        flow.sync_pr(self.api, self.api.pr_event("opened"))
+    def test_daily_reminder_after_review_sync(self):
+        self.command("/take")
+        daily = {"schedule": "17 3 * * *"}
+        now = datetime(2026, 1, 10, tzinfo=timezone.utc)
+        flow.main(self.api, daily, "schedule", now)
+        self.assertFalse(self.api.comments[1])
         self.api.pr.update(state="closed")
-        flow.sync_pr(self.api, self.api.pr_event("closed"))
-        self.assertEqual(status(self.issue), "进行中")
-        self.assertEqual(self.issue["assignees"], [USER])
+        for _ in range(2):
+            flow.main(self.api, daily, "schedule", now)
+        self.assertEqual(len(self.api.comments[1]), 1)
 
 
 def fixture(api):

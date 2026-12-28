@@ -1,10 +1,42 @@
-// What the backend hands the page. Shared by both, so it imports nothing.
+export type Directory = {
+  id: string; name: string; path: string | null; legacyFolder?: string; hidden: boolean; missing: boolean
+  groups: Group[]; numberField: string; guide?: string
+}
+export type Group = { id: string; name: string; missing: boolean; path?: string | null; default?: boolean }
+export type Preferences = {
+  agent: string; start: boolean; prefix: boolean; notify: boolean
+  archive: 0 | 7 | 14 | 30; recent: 7 | 30 | 90; extra: string[]; zone: string
+  numbering: boolean; interval: 0 | 30 | 120 | 1440; oldNumberComment: boolean; guide: string
+}
+export type Account = { profile: string; sessionField: string; prefs: Preferences; lists: Directory[]; revision: number; legacy?: true; legacySource?: string; onboarded?: true }
+export type Membership = { list: string; group: string | null }
+export type Mode = 'open' | 'done' | 'ignored'
+export type ClaimFeedback = {
+  kind: 'failed' | 'unknown' | 'linked' | 'conflict'
+  stage: string; message: string; retryAt?: number
+  conversation?: string; title?: string; startRetry?: boolean; resume?: boolean
+  version?: number; sequence?: number; attempt?: string; cleanup?: boolean; chooseAgent?: boolean; terminal?: boolean
+}
 export type Row = {
   guid: string; title: string; url: string | null; due: string | null; completedAt: number | null
-  list: string; group: string | null; stage: '待领取' | '进行中' | '待验收' | '已完成'
-  // The Antumi conversation that holds it; gone when it is not in this Antumi any more.
+  where: Membership[]; location: Membership | null; parent: string | null; children: number | null
+  claimVersion?: number; claimOwner?: string | null; claimExact?: boolean; titleNotice?: string
+  stage: '待领取' | '进行中' | '待验收' | '已完成'; verified: boolean; groupKnown: boolean; ignored: boolean; pending: boolean; startRetry?: boolean; claimFeedback?: ClaimFeedback; number: number | null
   conversation: { id: string; title: string; waiting: boolean; gone: boolean } | null
 }
-// Lists in the order of the configuration; one without a project folder cannot be claimed from.
-export type Board = { lists: { name: string; groups: string[]; claimable: boolean }[]; rows: Row[] }
-export type Claimed = { conversation: string; title: string; problem: string | null }
+export type Board = { profile: string; lists: Directory[]; rows: Row[]; recent: number; zone: string; stale?: { message: string; retryAt?: number } }
+export type Family = { rows: Row[]; total: number; done: number; complete: boolean }
+export type AgentChoice = {
+  key: string; kind: string; label: string; issue: string; profileId?: string; profileName?: string
+  model?: string | null; capability?: 'readOnly' | 'develop'
+}
+export type AgentCatalog = { choices: AgentChoice[]; error: string }
+export type Settings = { active: string; profiles: string[]; account: Account; projects: string[]; legacy: Account | null; legacyProblem: string; preferencesProblem?: string; archiveProblem?: string; numberingProblems: { task: string; reason: string }[] }
+export type ClaimPreview = {
+  token: string; path: string | null; agent: string; agentLabel: string; agentError: string; start: boolean
+  original: Membership[]; source: Membership | null; target: Membership | null
+  pending: boolean; firstWrite: boolean; sessionReady: boolean; numberWrite: boolean; oldNumberComment: string | null
+  recovery: { id: string; title: string; createdAt: number }[] | null; conflict: string | null
+  attempt?: string; holder?: string; retryBinding?: boolean; recoveryBlocked?: boolean
+}
+export type Claimed = { conversation: string; title: string; problem: string | null; feedback?: ClaimFeedback }
