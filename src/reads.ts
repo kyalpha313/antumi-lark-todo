@@ -1,64 +1,171 @@
-import { randomUUID } from 'node:crypto'
+import { PluginError } from '@antumi/plugin-sdk'
 import { savedAccount, scope, type Context } from './config.js'
 import { LimitError, isLimit } from './rate.js'
 import { serial, storage } from './storage.js'
-import type { Account, Board, Family } from './row.js'
+import { generationKey, viewScope } from './view-evidence.js'
+import type { Account, Board, Family, Mode, Row } from './row.js'
 
-type Snapshot = { run?: string; at: number; revision: number; generation: number; board: Board }
-const keyFor = (profile: string) => `${scope(profile)}view-generation`
-export function invalidateViews(context: Context, profile: string): void {
+export { invalidateViews } from './view-evidence.js'
+
+const VIEW_TTL = 2500
+export const VIEW_CHANGED = '待办范围已变化，请重新读取'
+const boardKey = (profile: string, mode: Mode) => scope(profile) + 'read-board:' + mode
+type Snapshot = { scope: string; at: number; board: Board }
+type ReadFailure = { scope: string; at: number; source: string; retryAt?: number }
+type FamilySnapshot = { scope: string; at: number; revision?: number; ready: Record<string, Family> }
+const familySeedKey = (profile: string) => scope(profile) + 'read-children'
+
+function priorBoard(context: Context, account: Account, mode: Mode): Snapshot | undefined {
   const local = storage(context)
-  local.set(keyFor(profile), Number(local.get(keyFor(profile)) ?? 0) + 1)
+  const old = local.get(scope(account.profile) + 'view:' + mode) as
+    { at: number; revision: number; generation: number; board: Board } | undefined
+  if (!old?.board || old.board.profile !== account.profile || old.revision !== account.revision ||
+      old.generation !== Number(local.get(generationKey(account.profile)) ?? 0) || account.legacySource ||
+      old.board.recent !== account.prefs.recent || old.board.zone !== account.prefs.zone) return
+  const signature = viewScope(context, account)
+  const rows = old.board.rows.map((row) => ({
+    ...row, groupKnown: false, verified: false, ...(row.stage === '待领取' ? { stage: '待核实' as const, claimOwner: undefined } : {})
+  }))
+  return { at: old.at, scope: signature, board: { ...old.board, rows, scope: signature, syncedAt: old.at } }
 }
 
-export async function boardRead(context: Context, account: Account, mode: string, load: () => Promise<Board>, refresh = false): Promise<Board> {
-  const { profile, revision } = account
-  const key = scope(profile) + 'view:' + mode
+export function boardSnapshot(context: Context, account: Account, mode: Mode): Board | null {
+  const local = storage(context)
+  const key = boardKey(account.profile, mode)
+  const signature = viewScope(context, account)
+  const snapshot = local.get(key) as Snapshot | undefined
+  const progress = local.get(key + ':progress') as Snapshot | undefined
+  const failure = local.get(key + ':failure') as ReadFailure | undefined
+  const usable = snapshot?.scope === signature ? snapshot : progress?.scope === signature ? progress : priorBoard(context, account, mode)
+  if (failure?.scope === signature && failure.at > (usable?.at ?? 0)) {
+    const retryAt = failure.retryAt
+    const message = retryAt ? new LimitError(failure.source, undefined, retryAt).message : failure.source
+    if (usable) return { ...usable.board, stale: { message, retryAt } }
+    if (retryAt && retryAt > Date.now()) return { profile: account.profile, scope: signature, lists: account.lists, rows: [],
+      recent: account.prefs.recent, zone: account.prefs.zone, partial: true, stale: { message, retryAt } }
+  }
+  return usable?.board ?? null
+}
+
+export function latestBoardRow(context: Context, account: Account, guid: string): Row | undefined {
+  const local = storage(context)
+  const signature = viewScope(context, account)
+  let latest: Row | undefined
+  for (const mode of ['open', 'done'] as const) {
+    const key = boardKey(account.profile, mode)
+    for (const candidate of [key, key + ':progress']) {
+      const snapshot = local.get(candidate) as Snapshot | undefined
+      if (snapshot?.scope !== signature) continue
+      const row = snapshot.board.rows.find((item) => item.guid === guid)
+      if (row && (row.observed ?? 0) > (latest?.observed ?? 0)) latest = row
+    }
+  }
+  return latest
+}
+
+export async function assertView(context: Context, account: Account, signature: string) {
+  context.signal.throwIfAborted()
+  const current = await savedAccount(context, account.profile) ?? account
+  if (viewScope(context, current) !== signature) throw new PluginError(VIEW_CHANGED)
+}
+
+function fallback(context: Context, account: Account, mode: Mode, previous: Board, message: string, retryAt?: number): Board {
+  const { profile, lists, prefs } = account
+  const flags = (storage(context).get(scope(profile) + 'ignored') ?? {}) as Record<string, unknown>
+  const visible = new Set(lists.filter((list) => !list.hidden && !list.missing).map(({ id }) => id))
+  const signature = viewScope(context, account)
+  const rows = previous.rows.flatMap((row) => {
+    if (mode === 'ignored') return flags[row.guid] ? [row] : []
+    if (flags[row.guid] || (mode === 'done' && (row.completedAt ?? 0) < Date.now() - prefs.recent * 86_400_000)) return []
+    const where = row.where.filter(({ list }) => visible.has(list))
+    const location = row.location && visible.has(row.location.list) ? row.location : where[0] ?? null
+    if (!location && (signature !== previous.scope || row.where.length || row.location)) return []
+    return [{ ...row, where, location, groupKnown: location?.list === row.location?.list && row.groupKnown }]
+  })
+  const sameScope = signature === previous.scope
+  return { ...previous, profile, lists: sameScope ? previous.lists : lists, rows,
+    scope: signature, recent: prefs.recent, zone: prefs.zone,
+    partial: true, ...(sameScope ? {} : { syncedAt: undefined, familyRevision: undefined }), stale: { message, ...(retryAt ? { retryAt } : {}) } }
+}
+
+export async function boardRead(context: Context, account: Account, mode: Mode, load: (
+  publish: (board: Board) => Promise<void>
+) => Promise<{ board: Board; families?: Record<string, Family> }>, refresh = false): Promise<Board> {
+  const { profile } = account
+  const key = boardKey(profile, mode)
+  const local = storage(context)
+  const signature = viewScope(context, account)
   const started = Date.now()
-  const enteredSnapshot = storage(context).get(key) as Snapshot | undefined
-  const enteredWith = storage(context).get(key + ':failure') as { retryAt?: number } | undefined
+  const enteredFailure = local.get(key + ':failure') as ReadFailure | undefined
+  const entered = local.get(key) as Snapshot | undefined
   return serial(context, key, async () => {
-    const local = storage(context)
-    const generation = Number(local.get(keyFor(profile)) ?? 0)
+    await assertView(context, account, signature)
     const previous = local.get(key) as Snapshot | undefined
-    if (previous?.revision === revision && previous.generation === generation && previous.board.recent === account.prefs.recent &&
-        previous.board.zone === account.prefs.zone && (!refresh || previous.run !== enteredSnapshot?.run) && Date.now() - previous.at < 2500) return previous.board
+    const savedFailure = local.get(key + ':failure') as ReadFailure | undefined
+    const recent = previous?.scope === signature && Date.now() - previous.at < VIEW_TTL
+    if (recent && (!refresh || previous.at !== entered?.at)) return previous.board
+    const publish = async (board: Board) => {
+      await assertView(context, account, signature)
+      local.set(key + ':progress', { scope: signature, at: Date.now(), board: { ...board, scope: signature, partial: true } })
+    }
     try {
-      const failed = local.get(key + ':failure') as { revision: number; generation: number; at: number; source: string; retryAt: number } | undefined
-      if (failed?.revision === revision && failed.generation === generation && (failed.at > started || failed.retryAt !== enteredWith?.retryAt) && failed.retryAt > Date.now())
-        throw new LimitError(failed.source, undefined, failed.retryAt)
-      const board = await load()
-      if (generation === Number(local.get(keyFor(profile)) ?? 0)) local.set(key, { run: randomUUID(), at: Date.now(), revision, generation, board })
-      return board
+      if (savedFailure?.scope === signature && savedFailure.retryAt &&
+          (savedFailure.at > started || savedFailure.retryAt !== enteredFailure?.retryAt) && savedFailure.retryAt > Date.now())
+        throw new LimitError(savedFailure.source, undefined, savedFailure.retryAt)
+      if (savedFailure?.scope === signature && savedFailure.at >= started && !savedFailure.retryAt)
+        throw new PluginError(savedFailure.source)
+      const { board, families } = await load(publish)
+      await assertView(context, account, signature)
+      const at = Date.now()
+      const syncedAt = board.warning || board.partial ? (previous?.scope === signature ? previous.board.syncedAt : undefined) : at
+      const familyRevision = board.familyRevision ?? (previous?.scope === signature ? previous.board.familyRevision : undefined)
+      const finished = { ...board, scope: signature, ...(syncedAt ? { syncedAt } : {}), ...(familyRevision ? { familyRevision } : {}) }
+      const record = { scope: signature, at, board: finished }
+      if (mode === 'open' && board.familyRevision) {
+        local.setMany([[key, record], [familySeedKey(profile), { scope: signature, at, revision: board.familyRevision, ready: families ?? {} }]])
+      } else local.set(key, record)
+      local.delete(key + ':progress')
+      local.delete(key + ':failure')
+      return finished
     } catch (error) {
-      if (isLimit(error) && error.retryAt) local.set(key + ':failure', { revision, generation, at: Date.now(), source: error.source, retryAt: error.retryAt })
-      if (!previous) throw error
+      const current = await savedAccount(context, profile) ?? account
+      if (viewScope(context, current) !== signature) throw new PluginError(VIEW_CHANGED)
       const message = error instanceof Error ? error.message : String(error)
-      const { lists, prefs, revision: latestRevision } = await savedAccount(context, profile) ?? account
-      const flags = (local.get(scope(profile) + 'ignored') ?? {}) as Record<string, unknown>
-      const visible = new Set(lists.filter((list) => !list.hidden && !list.missing).map(({ id }) => id))
-      const rows = previous.board.rows.flatMap((row) => {
-        if (mode === 'ignored') return flags[row.guid] ? [row] : []
-        if (flags[row.guid] || (mode === 'done' && (row.completedAt ?? 0) < Date.now() - prefs.recent * 86_400_000)) return []
-        const where = row.where.filter(({ list }) => visible.has(list))
-        const location = row.location && visible.has(row.location.list) ? row.location : where[0] ?? null
-        return location || (previous.revision === latestRevision && !row.where.length && !row.location) ? [{ ...row, where, location }] : []
-      })
-      return { ...previous.board, lists, rows, recent: prefs.recent, zone: prefs.zone,
-        stale: { message, ...(isLimit(error) && error.retryAt ? { retryAt: error.retryAt } : {}) } }
+      const retryAt = isLimit(error) ? error.retryAt : undefined
+      const progress = local.get(key + ':progress') as Snapshot | undefined
+      local.set(key + ':failure', { scope: signature, at: Date.now(), source: isLimit(error) ? error.source : message, ...(retryAt ? { retryAt } : {}) })
+      const usable = (previous?.scope === signature ? previous : undefined) ??
+        (progress?.scope === signature ? progress : undefined) ?? priorBoard(context, current, mode) ?? previous
+      if (!usable) throw error
+      return fallback(context, current, mode, usable.board, message, retryAt)
     }
   })
 }
 
-export async function familyRead(context: Context, profile: string, guid: string, revision: number, load: () => Promise<Family>, refresh = false): Promise<Family> {
-  const key = `${scope(profile)}family:${guid}`
+export async function familyRead(context: Context, account: Account, guid: string,
+  load: () => Promise<{ family: Family; observed: number }>, refresh = false): Promise<Family> {
+  const { profile } = account
+  const key = scope(profile) + 'read-family:' + guid
+  const local = storage(context)
+  const signature = viewScope(context, account)
+  type Entry = { at: number; scope: string; revision: number; observed: number; family: Family }
+  const entered = local.get(key) as Entry | undefined
   return serial(context, key, async () => {
-    const local = storage(context)
-    const generation = Number(local.get(keyFor(profile)) ?? 0)
-    const previous = local.get(key) as { at: number; revision: number; generation: number; family: Family } | undefined
-    if (!refresh && previous?.revision === revision && previous.generation === generation && Date.now() - previous.at < 2500) return previous.family
-    const family = await load()
-    if (generation === Number(local.get(keyFor(profile)) ?? 0)) local.set(key, { at: Date.now(), revision, generation, family })
+    await assertView(context, account, signature)
+    const stored = local.get(key) as Entry | undefined
+    const previous = stored?.scope === signature ? stored : undefined
+    const seed = local.get(familySeedKey(profile)) as FamilySnapshot | undefined
+    const revision = seed?.scope === signature ? seed.revision ?? 0 : 0
+    if (!refresh && seed && revision > (previous?.observed ?? 0) && Date.now() - seed.at < 30_000) {
+      const ready = seed.ready[guid]
+      if (ready) return ready
+    }
+    if (previous?.family.complete && previous.revision === revision && Date.now() - previous.at < VIEW_TTL &&
+        (!refresh || entered?.observed !== previous.observed)) return previous.family
+    const { family, observed } = await load()
+    await assertView(context, account, signature)
+    // An incomplete query cannot be reused, but its order still supersedes an older seed.
+    local.set(key, { at: Date.now(), scope: signature, revision, observed, family })
     return family
   })
 }

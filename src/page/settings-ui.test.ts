@@ -1,0 +1,254 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import type { Board } from '../row.js'
+import { account, CHILD, legacy, makeTask, setup, T } from '../test-setup.js'
+
+const { connect } = vi.hoisted(() => ({ connect: vi.fn() }))
+vi.mock('@antumi/plugin-sdk/page', () => ({ connect }))
+
+// Minimal DOM for exercising the page callbacks without a browser or Antumi host.
+class Node {
+  children: Node[] = []
+  parent?: Node
+  value = ''
+  disabled = false
+  open = false
+  content = ''
+  onclick?: () => void
+  oninput?: () => void
+  onchange?: () => void
+  onsubmit?: (event: { preventDefault: () => void }) => void
+  classList = { add() {} }
+  readonly events = new Map<string, () => void>()
+  constructor(readonly tag: string) {}
+  get textContent(): string { return this.content + this.children.map((child) => child.textContent).join('') }
+  set textContent(text: string) { this.content = text }
+  get isConnected(): boolean { return this.tag === 'root' || Boolean(this.parent?.isConnected) }
+  dataset: Record<string, string> = {}
+  hidden = false
+  attributes = new Map<string, string>()
+  setAttribute(key: string, value: string) { this.attributes.set(key, value) }
+  contains(node: Node) { return [...this.walk()].includes(node) }
+  focus() { (globalThis as unknown as { document: { activeElement: Node } }).document.activeElement = this }
+  addEventListener(name: string, listener: () => void) { this.events.set(name, listener) }
+  append(...children: Node[]) {
+    for (const child of children) {
+      child.remove()
+      this.children.push(child)
+      child.parent = this
+    }
+  }
+  get childElementCount() { return this.children.length }
+  prepend(child: Node) { child.remove(); this.children.unshift(child); child.parent = this }
+  add(child: Node) { this.append(child) }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this)
+    this.parent = undefined
+  }
+  replaceChildren(...children: Node[]) {
+    for (const child of this.children) child.parent = undefined
+    this.children = []
+    this.content = ''
+    this.append(...children)
+  }
+  showModal() { this.open = true }
+  close() { this.open = false; this.events.get('close')?.() }
+  click() {
+    expect(this.disabled).toBe(false)
+    this.events.get('click')?.()
+    this.onclick?.()
+  }
+  *walk(): Iterable<Node> {
+    yield this
+    for (const child of this.children) yield* child.walk()
+  }
+}
+
+afterEach(() => vi.unstubAllGlobals())
+
+async function mount(call: (method: string, args?: Record<string, unknown>) => Promise<unknown>, state?: unknown, setState = (_state: unknown) => {}) {
+  vi.resetModules()
+  const root = new Node('root')
+  vi.stubGlobal('HTMLButtonElement', Node)
+  vi.stubGlobal('document', { createElement: (tag: string) => new Node(tag), getElementById: () => root, addEventListener() {} })
+  vi.stubGlobal('Option', class extends Node {
+    constructor(label: string, value: string) { super('option'); this.textContent = label; this.value = value }
+  })
+  connect.mockResolvedValue({ call, state, setState })
+  const entry = './main.js'
+  await import(entry)
+  return root
+}
+
+async function find(root: Node, predicate: (item: Node) => boolean) {
+  return vi.waitFor(() => {
+    const node = [...root.walk()].find(predicate)
+    expect(node).toBeDefined()
+    return node!
+  })
+}
+const getButton = (root: Node, name: string) => find(root, (node) => node.tag === 'button' && node.textContent === name)
+const press = async (root: Node, name: string) => (await getButton(root, name)).click()
+const getControl = async (root: Node, name: string) =>
+  (await find(root, (node) => node.tag === 'label' && node.children[0]?.textContent === name)).children[1]!
+const shows = (root: Node, text: string) => vi.waitFor(() => expect(root.textContent).toContain(text))
+
+it('无档案来源的新用户通过原选择器载入草稿，取消后可重新配置并保存', async () => {
+  const made = setup({ first: null })
+  const root = await mount(made.page)
+  async function enterName() {
+    await shows(root, '按名称添加已有档案')
+    const name = await getControl(root, '档案名称')
+    name.value = 'fixture'
+    name.oninput?.()
+    name.parent?.parent?.onsubmit?.({ preventDefault() {} })
+    await vi.waitFor(async () => expect((await getControl(root, '飞书档案')).value).toBe('fixture'))
+  }
+  await press(root, '设置')
+  await enterName()
+  expect(made.calls).toEqual([])
+  expect(made.local.get('v4:active')).toBeUndefined()
+  await press(root, '取消')
+  expect([...root.walk()].some((node) => node.tag === 'dialog')).toBe(false)
+  await press(root, '设置')
+  await shows(root, '按名称添加已有档案')
+  expect((await getControl(root, '飞书档案')).value).toBe('')
+  await enterName()
+  await press(root, '清单与目录')
+  await press(root, '刷新清单与项目')
+  await shows(root, '已刷新清单与项目')
+  await press(root, '保存并使用此档案')
+  await shows(root, '已保存设置')
+  expect(made.local.get('v4:active')).toBe('fixture')
+})
+
+it('同名档案取消后换身份重开，清单预览和保存只使用新身份', async () => {
+  let identity = 'subject-A'
+  const made = setup({ first: null, profileReader: async () => [
+    { profile: 'fixture', identity, label: identity, active: true, tokenStatus: 'valid' }
+  ] })
+  made.catalog.set('fixture', [{ guid: 'LA', name: '身份 A 的清单', groups: [] }])
+  const previews: unknown[] = []
+  const root = await mount((method, args) => {
+    if (method === 'settings' && args?.profileIdentity) previews.push(args.profileIdentity)
+    return made.page(method, args)
+  })
+  await press(root, '设置')
+  await vi.waitFor(async () => expect((await getControl(root, '飞书档案')).value).toBe('fixture'))
+  await press(root, '清单与目录')
+  await press(root, '刷新清单与项目')
+  await shows(root, '身份 A 的清单')
+  await shows(root, '已刷新清单与项目')
+  await press(root, '取消')
+  expect([...root.walk()].some((node) => node.tag === 'dialog')).toBe(false)
+  expect(made.local.get('v4:active')).toBeUndefined()
+
+  identity = 'subject-B'
+  made.catalog.set('fixture', [{ guid: 'LB', name: '身份 B 的清单', groups: [] }])
+  await press(root, '设置')
+  await vi.waitFor(async () => expect((await getControl(root, '飞书档案')).value).toBe('fixture'))
+  await press(root, '清单与目录')
+  expect(root.textContent).not.toContain('身份 A 的清单')
+  await press(root, '刷新清单与项目')
+  await shows(root, '身份 B 的清单')
+  await shows(root, '已刷新清单与项目')
+  await press(root, '保存并使用此档案')
+  await shows(root, '已保存设置')
+  expect(made.local.get('v4:account:fixture')).toMatchObject({ profileIdentity: identity, lists: [{ id: 'LB' }] })
+  expect(previews).toEqual(['subject-A', 'subject-B'])
+})
+
+it('保存同一档案的隐藏范围立即请求新视图，并忽略较早的列表响应', async () => {
+  const made = setup({ first: account() })
+  let listCalls = 0
+  let release: (() => void) | undefined
+  let oldReply: Promise<unknown> | undefined
+  const root = await mount(async (method, args) => {
+    if (method !== 'list' || args?.snapshot) return made.page(method, args)
+    if (++listCalls === 2) {
+      oldReply = made.page(method, args)
+      await new Promise<void>((resolve) => { release = resolve })
+      return oldReply
+    }
+    return made.page(method, args)
+  })
+  await shows(root, '测试任务')
+  await press(root, '刷新')
+  await vi.waitFor(() => expect(release).toBeDefined())
+  try {
+    await oldReply
+    await press(root, '设置')
+    await shows(root, '按名称添加已有档案')
+    await press(root, '清单与目录')
+    const scope = await getControl(root, '在会话中显示')
+    scope.value = 'hidden'
+    scope.onchange?.()
+    await press(root, '保存并使用此档案')
+    await shows(root, '已保存设置')
+    await shows(root, '没有未完成的待办')
+    expect(listCalls).toBe(3)
+  } finally { release?.() }
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(root.textContent).not.toContain('测试任务')
+})
+
+it('首次读取失败仍可导入旧档案，导入后刷新失败也不恢复旧入口', async () => {
+  const made = setup({ first: null, legacy })
+  made.limits.push({ cmd: 'task tasklists tasks', remaining: 1, error: new Error('测试首次读取失败') })
+  const root = await mount(async (method, args) => {
+    if (method === 'list' && made.local.get('v4:active')) throw new Error('测试导入后刷新失败')
+    return made.page(method, args)
+  })
+  await shows(root, '测试首次读取失败')
+  await press(root, '核对旧版设置')
+  const save = await getButton(root, '确认导入并保存')
+  await vi.waitFor(() => expect(save.disabled).toBe(false))
+  save.click()
+  await shows(root, '测试导入后刷新失败')
+  expect(root.textContent).not.toContain('核对旧版设置')
+  expect(made.local.get('v4:active')).toBe(legacy.profile)
+})
+
+it('旧版快照补齐后仍为只读，折叠、焦点及顶层计数随刷新和重开保留', async () => {
+  const made = setup({ first: null, legacy, listing: 'complete' })
+  made.fixture().set(CHILD, makeTask({ parent: T, title: '测试子项' }))
+  const board = await made.page<Board>('list')
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => { resolve = done })
+  let state: unknown
+  const root = await mount(async (method, args) => {
+    if (method === 'list' && args?.snapshot) return { ...board, partial: true, syncedAt: undefined }
+    if (method === 'list') await promise
+    return made.page(method, args)
+  }, undefined, (value) => { state = value })
+  try {
+    await shows(root, '核对旧版设置')
+    const fold = await getButton(root, '清单一—')
+    expect(root.textContent).not.toContain('没有未完成的待办')
+    expect([...root.walk()].some((n) => n.tag === 'button' && n.textContent === '领取')).toBe(false)
+    fold.focus()
+    fold.click()
+  } finally { resolve() }
+  await shows(root, '上次同步成功')
+  const header = await getButton(root, '清单一1')
+  expect(header.attributes.get('aria-expanded')).toBe('false')
+  expect((globalThis as unknown as {document: {activeElement: Node}}).document.activeElement).toBe(header)
+  expect(root.textContent).toContain('核对旧版设置')
+  const reopened = await mount(made.page, state)
+  await shows(reopened, '上次同步成功')
+  const restored = await getButton(reopened, '清单一1')
+  expect(restored.attributes.get('aria-expanded')).toBe('false')
+  const before = made.calls.length
+  restored.click()
+  await press(reopened, '子任务 1')
+  await shows(reopened, '测试子项')
+  expect((await getButton(reopened, '清单一1')).attributes.get('aria-expanded')).toBe('true')
+  expect(made.calls).toHaveLength(before)
+})
+
+it('范围未核实的空快照不显示没有待办', async () => {
+  const made = setup({ listing: 'complete' })
+  const board = await made.page<Board>('list')
+  const root = await mount(async () => ({ ...board, rows: [], partial: true }))
+  await shows(root, '任务总数待核实')
+  expect(root.textContent).not.toContain('没有未完成的待办')
+})

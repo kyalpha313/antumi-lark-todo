@@ -2,14 +2,15 @@ import { PluginHostError, type PluginSchedules } from '@antumi/plugin-sdk'
 import { isLimit, regulatedLark, type Transport } from './rate.js'
 import { invalidateViews } from './reads.js'
 import { serial, storage } from './storage.js'
-import { DAY, savedAccount, scope } from './config.js'
+import { checkSaved, DAY, savedAccount, scope } from './config.js'
 import { runLark, type Lark } from './lark.js'
 import { archivalInventory } from './associations.js'
 import { BudgetError, requireTime, withBudget } from './budget.js'
 import { conversationKey, type Link, work } from './work.js'
 import { archiveEnabled, periodicNumbering } from './preferences.js'
+import { profileGuard, type ProfileReader } from './profiles.js'
 
-export function createSchedules(lark: Lark = runLark, transport: Transport = regulatedLark): PluginSchedules {
+export function createSchedules(lark: Lark = runLark, transport: Transport = regulatedLark, profiles?: ProfileReader): PluginSchedules {
   return {
     async archive(original) {
       const context = withBudget(original, 46_000)
@@ -28,7 +29,9 @@ export function createSchedules(lark: Lark = runLark, transport: Transport = reg
         await serial(context, scope(profile), async () => {
           const account = await savedAccount(context, profile)
           if (!account || !archiveEnabled(account.prefs.archive)) return
-          const service = work(context, account, lark, transport)
+          const check = profileGuard(context, account, profiles, () => checkSaved(context, account))
+          try { await check?.() } catch { return }
+          const service = work(context, account, lark, transport, check)
           const age = account.prefs.archive * DAY
           const old = (at: number) => Number.isSafeInteger(at) && at > 0 && Date.now() - at >= age
           const prefix = scope(profile) + 'link:'
@@ -48,7 +51,12 @@ export function createSchedules(lark: Lark = runLark, transport: Transport = reg
               const { conversation } = await host.call('conversations.get', { id })
               if (!conversation.archived && conversation.state === 'idle' && old(conversation.updatedAt)) candidates.push(conversation)
             } catch (error) {
-              if (error instanceof PluginHostError && error.code === 'not-found') local.delete(conversationKey(id))
+              if (error instanceof PluginHostError && error.code === 'not-found') {
+                try {
+                  await check?.()
+                  local.delete(conversationKey(id))
+                } catch { return }
+              }
             }
           }
           if (!candidates.length) return
@@ -73,6 +81,7 @@ export function createSchedules(lark: Lark = runLark, transport: Transport = reg
               const { conversation: current } = await host.call('conversations.get', { id: conversation.id })
               if (current.id !== conversation.id || current.archived || current.state !== 'idle' || current.updatedAt !== conversation.updatedAt ||
                 current.lastTurn !== conversation.lastTurn || !old(current.updatedAt)) continue
+              await check?.()
               await host.call('conversations.archive', { id: current.id })
             } catch { /* 核实失败或宿主拒绝时保留会话。 */ }
           }
@@ -88,10 +97,12 @@ export function createSchedules(lark: Lark = runLark, transport: Transport = reg
           if (!account || account.prefs.numbering !== true || !periodicNumbering(account.prefs.interval)) return
           const lastKey = `${scope(profile)}last-numbering`
           if (Date.now() - Number(await local.get(lastKey) ?? 0) < account.prefs.interval * 60_000) return
-          await local.set(lastKey, Date.now())
+          const check = profileGuard(context, account, profiles, () => checkSaved(context, account))
+          try { await check?.() } catch { return }
+          local.set(lastKey, Date.now())
           const errorKey = `${scope(profile)}numbering-problems`
           try {
-            const result = await work(context, account, lark, transport).backfill()
+            const result = await work(context, account, lark, transport, check).backfill()
             if (result.written) invalidateViews(context, profile)
             local.set(errorKey, result.errors)
           } catch (error) {

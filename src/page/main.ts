@@ -1,7 +1,11 @@
 import { connect, type PageHost } from '@antumi/plugin-sdk/page'
-import type { Account, AgentCatalog, Board, ClaimFeedback, ClaimPreview, Claimed, Directory, Family, Membership, Mode, Row, Settings } from '../row.js'
-import { mergeDraft, openableTaskUrl, requestVersions, rowFeedback, sections, viewFrom, when } from './board.js'
+import type { Account, AgentCatalog, Board, BoardReply, ClaimFeedback, ClaimPreview, Claimed, Directory, Family, Membership, Mode, NumberFieldChoice, ProfileCatalog, Row, Settings } from '../row.js'
+import { mergeDraft, openableTaskUrl, requestVersions, rowFeedback, viewFrom, when } from './board.js'
+import { acceptsFieldResult, allowsProfileByName, profileSelectionProblem } from './settings-state.js'
+import { currentRow, familyRequests as createFamilyRequests, needsFamilyRefresh, visibleRows } from './read-view.js'
+import { listFolds, listSections } from './list-fold.js'
 import { guides, MAX_GUIDE } from '../guides.js'
+import { accessMessage, LEGACY_SOURCE_CHANGED, WRITE_ACCESS, type WriteAccess } from '../access.js'
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag)
@@ -58,7 +62,9 @@ function dialog(title: string) {
   const foot = element('div', 'foot')
   const status = element('p', 'sub')
   status.setAttribute('role', 'status')
-  const close = button('取消', () => node.close())
+  const close = element('button', '', '取消')
+  close.type = 'button'
+  close.onclick = () => node.close()
   node.append(heading, body, status, foot)
   const actions = (...items: HTMLElement[]) => foot.replaceChildren(close, ...items)
   actions()
@@ -78,13 +84,16 @@ function start(host: PageHost, root: HTMLElement): void {
   let profile: string | undefined
   const boards: Partial<Record<Mode, Board>> = {}
   const families = new Map<string, Family>()
+  const familyRequests = createFamilyRequests<Family>()
+  const familyBoards = new Map<string, number | undefined>()
   const familyStatus = new Map<string, { loading?: true; error?: string }>()
   const rowRequests = requestVersions()
   const claimBusy = new Set<string>()
   const pageState = host.state as { claimFeedback?: [string, ClaimFeedback][] } | null
   const feedback = new Map(pageState?.claimFeedback ?? [])
+  const folds = listFolds(host.state)
   const claimKey = (guid: string, named = profile) => JSON.stringify([named, guid])
-  const saveState = () => host.setState({ mode, claimFeedback: [...feedback].slice(-24) })
+  const saveState = () => host.setState(folds.withState({ mode, claimFeedback: [...feedback].slice(-24) }))
   const setFeedback = (key: string, note: ClaimFeedback) => {
     const previous = feedback.get(key)
     if ((previous?.version ?? 0) > (note.version ?? 0) ||
@@ -99,10 +108,11 @@ function start(host: PageHost, root: HTMLElement): void {
   let loading = false
   let revision = 0
   let requested: { mode: Mode; profile: string | undefined; at: number } | undefined
-  let queuedRefresh = false
+  let cooldownTimer: ReturnType<typeof setTimeout> | undefined
   let debounce: ReturnType<typeof setTimeout> | undefined
   const details = new Map<string, Row>()
   let catalog: Directory[] = []
+  let writeAccess: WriteAccess | undefined
 
   const settingsBtn = button('设置', () => void settings())
   const again = button('刷新', () => void refresh(true))
@@ -110,7 +120,12 @@ function start(host: PageHost, root: HTMLElement): void {
   filters.setAttribute('role', 'group')
   filters.setAttribute('aria-label', '待办操作')
   const modes = modeKeys.map((value) => button(keys[value], () => {
-    mode = value
+    if (mode !== value) {
+      rowRequests.invalidate()
+      familyRequests.clear()
+      for (const [task, status] of familyStatus) if (status.loading) familyStatus.delete(task)
+      mode = value
+    }
     saveState()
     failure = ''
     void refresh()
@@ -132,45 +147,103 @@ function start(host: PageHost, root: HTMLElement): void {
     popup.node.addEventListener('close', () => popup.node.remove(), { once: true })
     popup.node.showModal()
   }
-  const switchTo = (next: string) => {
-    if (profile === next) return
+  const switchTo = (next: string, force = false) => {
+    if (!force && profile === next) return
+    revision++
+    loading = false
+    failure = ''
+    clearTimeout(cooldownTimer)
     profile = next
     for (const key of modeKeys) delete boards[key]
     families.clear()
     familyStatus.clear()
+    familyRequests.clear()
+    familyBoards.clear()
     rowRequests.invalidate()
     details.clear()
     requested = undefined
     expanded.clear()
     busy.clear()
     catalog = []
+    writeAccess = undefined
     say('')
+    draw()
   }
 
   async function refresh(retry = false): Promise<void> {
     const wanted = mode
-    const named = profile
+    let named = profile
+    const previous = boards[wanted]
+    if ((previous?.stale?.retryAt ?? previous?.warning?.retryAt ?? 0) > Date.now()) { draw(); return }
     if (requested?.profile === named && requested?.mode === wanted) {
-      if (loading) { if (retry) queuedRefresh = true; return }
-      if (!retry && Date.now() - requested.at < 800) return
+      if (loading || !retry && Date.now() - requested.at < 800) { draw(); return }
     }
-    queuedRefresh = false
-    const mine = ++revision
-    rowRequests.invalidate()
-    for (const [task, flag] of familyStatus) if (flag.loading) familyStatus.delete(task)
+    let mine = ++revision
+    const current = () => mine === revision && mode === wanted
+    const args = () => ({ mode: wanted, profile: named })
     requested = { mode: wanted, profile: named, at: Date.now() }
     loading = true
     failure = ''
     draw()
-    try {
-      const next = await host.call<Board>('list', { mode: wanted, profile: named, refresh: retry })
-      if (mine !== revision) return
+    let poll: ReturnType<typeof setTimeout> | undefined
+    let polling = false
+    const accept = (next: BoardReply) => {
       if (profile !== next.profile) {
         switchTo(next.profile)
-        requested = { mode: wanted, profile: next.profile, at: Date.now() }
+        mine = revision
+        loading = true
+        named = next.profile
+        requested = { mode: wanted, profile: named, at: Date.now() }
+      }
+      writeAccess = next.writeAccess
+      if ('loadError' in next) {
+        failure = (boards[wanted] ? '显示上次成功的数据。' : '读取失败。') + next.loadError
+        return
+      }
+      if (boards[wanted] && boards[wanted]?.scope !== next.scope) {
+        details.clear()
+        families.clear()
+        familyBoards.clear()
+        familyStatus.clear()
+        familyRequests.clear()
+        rowRequests.invalidate()
       }
       catalog = next.lists
       boards[wanted] = next
+      draw()
+    }
+    const progress = async () => {
+      if (!polling || !current()) return
+      try {
+        const next = await host.call<Board | null>('list', { ...args(), snapshot: true })
+        if (!polling || !current()) return
+        if (next) accept(next)
+      } catch { /* The primary request reports the error. */ }
+      if (polling && current()) poll = setTimeout(() => void progress(), 600)
+    }
+    try {
+      const snapshot = await host.call<Board | null>('list', { ...args(), snapshot: true })
+      if (!current()) return
+      if (snapshot) accept(snapshot)
+      else if (previous) {
+        delete boards[wanted]
+        details.clear()
+        families.clear()
+        familyBoards.clear()
+        familyStatus.clear()
+        familyRequests.clear()
+        rowRequests.invalidate()
+        draw()
+      }
+      const cooling = snapshot?.stale ?? snapshot?.warning
+      if (cooling?.retryAt && cooling.retryAt > Date.now()) { failure = cooling.message; return }
+      polling = !snapshot?.syncedAt
+      if (polling) poll = setTimeout(() => void progress(), 200)
+      const next = await host.call<BoardReply>('list', { ...args(), refresh: retry })
+      if (!current()) return
+      polling = false
+      accept(next)
+      if ('loadError' in next) return
       for (const row of next.rows) {
         const key = claimKey(row.guid, next.profile)
         const optimistic = feedback.get(key)
@@ -180,27 +253,42 @@ function start(host: PageHost, root: HTMLElement): void {
           row.claimFeedback.conversation === optimistic.conversation && row.claimFeedback.startRetry === optimistic.startRetry) feedback.delete(key)
       }
       saveState()
-      if (!next.stale) details.clear()
-      failure = next.stale ? `显示上次成功的数据。${next.stale.message}` : ''
-      // 切回或换视图时只更新列表。手动刷新再更新已展开的子项，并串行请求以减少并发。
-      if (retry && !next.stale && wanted === 'open') for (const task of expanded) {
-        if (boards[wanted] !== next || profile !== next.profile || mode !== wanted) return
-        await loadFamily(task, next.profile, true)
+      loading = false
+      failure = next.stale ? `显示上次读取的数据。${next.stale.message}` : next.warning?.message ?? ''
+      draw()
+      if (wanted !== 'open' || !needsFamilyRefresh(previous, next)) return
+      const present = new Set(visibleRows(next, wanted, details).map(({ guid }) => guid))
+      for (const task of expanded) {
+        if (!current() || boards[wanted] !== next) break
+        if (familyBoards.has(task) && familyBoards.get(task) === next.familyRevision) continue
+        const nested = [...families.entries()].some(([parent, { rows }]) =>
+          expanded.has(parent) && familyBoards.get(parent) === next.familyRevision && rows.some(({ guid }) => guid === task))
+        if (present.has(task) || nested) await loadFamily(task)
       }
     } catch (error) {
-      if (mine !== revision) return
-      failure = `${boards[wanted] ? '显示上次成功的数据。' : '读取失败。'}${reason(error)}`
-      if (failure.includes('账号已切换')) {
-        switchTo('')
+      if (!current()) return
+      failure = `${boards[wanted] ? '显示上次读取的数据。' : '读取失败。'}${reason(error)}`
+      if (failure.includes('账号已切换') || failure.includes('待办范围已变化')) {
+        switchTo('', true)
         profile = undefined
-        loading = false
         return refresh()
       }
+      if (!boards[wanted]) {
+        try {
+          const failed = await host.call<Board | null>('list', { ...args(), snapshot: true })
+          if (failed && current()) accept(failed)
+        } catch { /* Retain the primary failure. */ }
+      }
     } finally {
-      if (mine === revision) {
+      polling = false
+      clearTimeout(poll)
+      if (current()) {
         loading = false
+        const board = boards[wanted]
+        const retryAt = board?.stale?.retryAt ?? board?.warning?.retryAt
+        clearTimeout(cooldownTimer)
+        if (retryAt && retryAt > Date.now()) cooldownTimer = setTimeout(draw, Math.min(retryAt - Date.now() + 10, 2 ** 31 - 1))
         draw()
-        if (queuedRefresh) { queuedRefresh = false; void refresh(true) }
       }
     }
   }
@@ -213,37 +301,45 @@ function start(host: PageHost, root: HTMLElement): void {
       const result = await host.call<Row>('detail', { profile: named, task: row.guid })
       if (current() && profile === named && mode === view) details.set(result.guid, result)
     } catch (error) { if (current() && profile === named && mode === view) say(errorText('读取任务详情失败', error)) }
-    finally { if (profile === named && mode === view) draw() }
+    finally { if (current() && profile === named && mode === view) draw() }
   }
 
-  async function loadFamily(guid: string, named = profile, refresh = false) {
+  function loadFamily(guid: string, named = profile, refresh = false): Promise<void> {
     const view = mode
-    const current = rowRequests.begin('family:' + guid)
+    const familyRevision = boards[view]?.familyRevision
+    const inFlight = familyRequests.inFlight(guid, familyRevision)
+    if (inFlight) return inFlight
+    const current = () => profile === named && mode === view && boards[view]?.familyRevision === familyRevision
     familyStatus.set(guid, { loading: true })
     draw()
-    try {
+    return familyRequests.load(guid, familyRevision, current, async () => {
       const family = await host.call<Family>('family', { task: guid, profile: named, refresh })
-      if (!current() || profile !== named || mode !== view) return
       if (!family.complete) throw new Error('飞书未返回完整的子任务')
+      return family
+    }, (family) => {
       families.set(guid, family)
+      familyBoards.set(guid, familyRevision)
       familyStatus.delete(guid)
-    } catch (error) {
-      if (current() && profile === named && mode === view) familyStatus.set(guid, { error: reason(error) })
-    }
-    if (current() && profile === named && mode === view) draw()
+      draw()
+    }, (error) => {
+      familyStatus.set(guid, { error: reason(error) })
+      draw()
+    })
   }
 
   async function expand(row: Row) {
     if (expanded.delete(row.guid)) { draw(); return }
     expanded.add(row.guid)
-    if (families.has(row.guid) && !familyStatus.has(row.guid)) { draw(); return }
+    const familyRevision = boards[mode]?.familyRevision
+    if (familyRequests.inFlight(row.guid, familyRevision) || families.has(row.guid) && !familyStatus.has(row.guid) &&
+        familyBoards.get(row.guid) === familyRevision) { draw(); return }
     await loadFamily(row.guid)
   }
 
   async function restore(tasks: string[], named: string | undefined, undo?: string) {
     try {
       await host.call('restore', { tasks, profile: named, undo })
-      if (named === profile) { say('已恢复'); await refresh(true) }
+      if (named === profile) { switchTo(named!, true); say('已恢复'); await refresh(true) }
     } catch (error) { if (named === profile) say(errorText('恢复失败', error)) }
   }
 
@@ -255,6 +351,7 @@ function start(host: PageHost, root: HTMLElement): void {
     try {
       const result = await host.call<{ tasks: string[]; undo: string }>('ignore', { profile: named, task: row.guid, children })
       if (named === profile) {
+        switchTo(named!, true)
         say(result.tasks.length > 1 ? `已忽略 ${result.tasks.length} 条待办` : `已忽略「${row.title}」`,
           button('撤销', () => void restore(result.tasks, named, result.undo)))
         await refresh(true)
@@ -438,7 +535,7 @@ function start(host: PageHost, root: HTMLElement): void {
       }
       if (plan?.path && !plan.conflict) {
         parts.push(element('p', '', `工作目录 ${plan.path}`), element('p', 'sub', `${plan.agentLabel || '尚未选择智能体'} · ${plan.start ? '自动开工' : '等你发起'}`))
-        if (plan.agentError) parts.push(element('p', 'sub late', plan.agentError), button('去选择新会话智能体', () => { popup.node.close(); void settings('领取与会话') }))
+        if (plan.agentError) parts.push(element('p', 'sub late', plan.agentError), button('去选择新会话智能体', () => { popup.node.close(); void settings('连接') }))
         if (!initial.pending && target && JSON.stringify(source) !== JSON.stringify(target)) {
           parts.push(element('p', '', `飞书归属将${source ? '改为' : '加入'}「${names(target)}」。`))
         }
@@ -517,7 +614,7 @@ function start(host: PageHost, root: HTMLElement): void {
   }
 
   function drawRow(itemRow: Row, zone: string, ancestors: string[] = []): HTMLElement {
-    const row = itemRow.ignored ? itemRow : details.get(itemRow.guid) ?? itemRow
+    const row = currentRow(itemRow, details)
     const wrapper = element('li', 'item')
     const item = element('div', 'row')
     const main = element('div', 'main')
@@ -526,11 +623,13 @@ function start(host: PageHost, root: HTMLElement): void {
     main.append(url ? button(row.title, () => host.open(url), 'name') : element('span', 'name', row.title))
     const due = when(row, Date.now(), zone)
     main.append(element('div', due.late ? 'sub late' : 'sub', due.text))
-    const child = families.get(row.guid)
+    const familyRevision = boards[mode]?.familyRevision
+    const child = familyBoards.get(row.guid) === familyRevision ? families.get(row.guid) : undefined
     const branch = familyStatus.get(row.guid)
     const key = claimKey(row.guid)
-    const outcome = rowFeedback(itemRow, feedback.get(key))
-    const canExpand = !row.ignored && mode === 'open' && row.children !== 0 && !ancestors.includes(row.guid)
+    const outcome = rowFeedback(row, feedback.get(key))
+    const stale = Boolean(boards[mode]?.stale) && row === itemRow
+    const canExpand = !row.ignored && mode === 'open' && (row.children !== 0 || expanded.has(row.guid)) && !ancestors.includes(row.guid)
     if (canExpand) {
       const isOpen = expanded.has(row.guid)
       const expander = button(isOpen ? '收起子任务' : row.children ? `子任务 ${row.children}` : '查看子任务', () => void expand(row), 'bare')
@@ -540,8 +639,10 @@ function start(host: PageHost, root: HTMLElement): void {
     }
     const waiting = row.conversation?.waiting === true && row.stage !== '已完成'
     const actions = element('div', 'action')
-    if (!row.verified && !row.ignored && !row.conversation && row.stage !== '已完成') actions.append(button(busy.has(row.guid) ? '读取中…' : '查看状态', () => void readDetail(row), 'bare'))
-    if (outcome) {
+    if (!row.ignored && (stale || row.stage === '待核实' || !row.groupKnown || !row.url)) actions.append(button(busy.has(row.guid) ? '读取中…' : '查看状态', () => void readDetail(row), 'bare'))
+    if (writeAccess) {
+      if (row.conversation && !row.conversation.gone) actions.append(button('打开会话', () => void openChat(row)))
+    } else if (outcome) {
       const pending = claimBusy.has(key)
       const wait = outcome.retryAt && !outcome.message.includes('可重试')
         ? new Date(outcome.retryAt).toLocaleTimeString() + ' 后可重试' : ''
@@ -554,7 +655,7 @@ function start(host: PageHost, root: HTMLElement): void {
       }
       const add = (text: string, act: () => void) => { const control = button(pending ? '处理中…' : text, act); control.disabled = pending; actions.append(control) }
       if (outcome.cleanup) add('清理本次领取记录', () => clearClaim(row, outcome))
-      if (outcome.chooseAgent) add('更改新会话智能体', () => void settings('领取与会话'))
+      if (outcome.chooseAgent) add('更改新会话智能体', () => void settings('连接'))
       if (outcome.startRetry) add('补发开工消息', () => void inspectClaim(row, true))
       if (outcome.resume) add('继续原领取', () => void claim(row))
       else if (outcome.kind === 'linked' && row.claimOwner === null) add('核实领取', () => void inspectClaim(row))
@@ -562,7 +663,7 @@ function start(host: PageHost, root: HTMLElement): void {
         add('核实领取', () => void inspectClaim(row))
       else if (outcome.kind === 'failed') add(row.pending ? '继续原领取' : '重试领取', () => void claim(row))
     } else if (row.ignored) actions.append(button('恢复', () => void restore([row.guid], profile)))
-    else if (row.pending || row.stage === '待领取') {
+    else if (row.pending || row.stage === '待领取' && row.verified && row.groupKnown && !stale) {
       if (!row.conversation || row.pending) actions.append(button(row.pending ? '重试领取' : '领取', () => void claim(row)))
       if (row.pending && row.conversation && !row.conversation.gone) actions.append(button('打开会话', () => void openChat(row)))
       if (!row.pending) {
@@ -574,7 +675,7 @@ function start(host: PageHost, root: HTMLElement): void {
     } else if (row.conversation?.gone) actions.append(element('span', 'sub', `会话 ${row.conversation.title}`))
     else if (row.conversation) actions.append(button('打开会话', () => void openChat(row)))
     const titleOwner = row.claimOwner ?? row.conversation?.id
-    if (row.titleNotice && titleOwner) {
+    if (!writeAccess && row.titleNotice && titleOwner) {
       main.append(element('div', 'sub', row.titleNotice))
       actions.append(button('同步会话标题', () => {
         const named = profile
@@ -583,11 +684,17 @@ function start(host: PageHost, root: HTMLElement): void {
             (error: unknown) => { if (profile === named) say(reason(error)) })
       }))
     }
-    item.append(main, element('span', waiting ? 'stage waiting' : 'stage muted', row.ignored ? '已忽略' : waiting ? '等你回复' : outcome?.kind === 'linked' && row.stage === '待领取' ? '已关联' : !row.verified && row.stage === '待领取' ? '待核实' : row.stage), actions)
+    item.append(main, element('span', waiting ? 'stage waiting' : 'stage muted', row.ignored ? '已忽略' : waiting ? '等你回复' : outcome?.kind === 'linked' && row.stage === '待领取' ? '已关联' : row.stage), actions)
     wrapper.append(item)
     if (canExpand && expanded.has(row.guid)) {
       const nested = element('ul', 'children')
-      for (const childRow of child?.rows ?? []) if (![...ancestors, row.guid].includes(childRow.guid)) nested.append(drawRow(childRow, zone, ancestors.concat(row.guid)))
+      const lineage = ancestors.concat(row.guid)
+      for (const item of child?.rows ?? []) {
+        const childRow = currentRow(item, details)
+        const visible = !childRow.where.length || childRow.where.some(({ list }) => catalog.some((entry) =>
+          entry.id === list && !entry.hidden && !entry.missing))
+        if (visible && childRow.parent === row.guid && !lineage.includes(childRow.guid)) nested.append(drawRow(childRow, zone, lineage))
+      }
       if (branch?.error) {
         const hint = element('li', 'sub late', (child ? '显示上次读取的数据。' : '') + errorText('读取子任务失败', branch.error))
         hint.append(button('重试子任务', () => void loadFamily(row.guid, profile, true)))
@@ -601,50 +708,102 @@ function start(host: PageHost, root: HTMLElement): void {
 
   function draw() {
     modes.forEach((control, index) => control.setAttribute('aria-pressed', String(modeKeys[index] === mode)))
-    again.disabled = loading
-    again.textContent = loading ? '读取中…' : '刷新'
     const board = boards[mode]
+    const visible = board ? visibleRows(board, mode, details) : []
+    const retryAt = board?.stale?.retryAt ?? board?.warning?.retryAt
+    again.disabled = loading || Boolean(retryAt && retryAt > Date.now())
+    again.textContent = '刷新'
+    const active = document.activeElement
+    const focusedList = active instanceof HTMLButtonElement && content.contains(active) ? active.dataset.listFold : undefined
+    let restoreFocus: HTMLButtonElement | undefined
     const parts: HTMLElement[] = []
+    if (writeAccess) {
+      const access = writeAccess
+      const banner = element('div', 'notice')
+      banner.append(element('div', '', accessMessage(access)), access.reason === 'settings_changed'
+        ? button('重新载入', () => void refresh(true))
+        : access.reason === 'legacy_import_required'
+          ? button('核对旧版设置', () => void settings('连接', profile, true))
+          : button('打开账号设置', () => void settings('连接')))
+      parts.push(banner)
+    }
+    if (loading || board?.partial || board?.syncedAt) {
+      const sync = element('p', 'sub', [
+        loading ? '正在同步飞书任务…' : board?.partial ? '任务总数待核实' : '',
+        board?.syncedAt ? `上次同步成功 ${new Date(board.syncedAt).toLocaleString()}` : ''
+      ].filter(Boolean).join(' · '))
+      sync.setAttribute('role', 'status')
+      parts.push(sync)
+    }
     if (failure) {
       const message = element('p', 'late', failure)
       message.setAttribute('role', 'alert')
       parts.push(message)
     }
     if (board && mode === 'done') parts.push(element('p', 'sub', `最近 ${board.recent} 天完成的待办`))
-    if (board && mode === 'ignored') {
-      const list = element('ul')
-      list.append(...board.rows.map((row) => drawRow(row, board.zone)))
-      parts.push(list)
-    } else for (const section of board ? sections({ ...board, rows: board.rows.map((row) => details.get(row.guid) ?? row) }) : []) {
-      parts.push(element('h2', '', section.name))
-      for (const group of section.groups) {
-        if (group.name) parts.push(element('h3', '', group.name))
-        const ul = element('ul')
-        ul.append(...group.rows.map((row) => drawRow(row, board?.zone ?? '')))
-        parts.push(ul)
+    if (board) {
+      for (const [index, section] of listSections({ ...board, rows: visible }, mode).entries()) {
+        const heading = element('h2')
+        const groups = element('div')
+        groups.id = `todo-list-${index}`
+        const control = button('', () => {
+          folds.toggle(section.key)
+          updateFold()
+          saveState()
+        }, 'list-fold')
+        const updateFold = () => {
+          const collapsed = folds.has(section.key)
+          if (collapsed && groups.contains(document.activeElement)) control.focus({ preventScroll: true })
+          groups.hidden = collapsed
+          control.setAttribute('aria-expanded', String(!collapsed))
+        }
+        control.dataset.listFold = section.key
+        control.setAttribute('aria-controls', groups.id)
+        control.setAttribute('aria-label', `${section.name}，${section.count === null ? '任务数待确认' : `${section.count} 项任务`}`)
+        control.append(element('span', 'list-fold-name', section.name), element('span', 'muted', String(section.count ?? '—')))
+        updateFold()
+        if (focusedList === section.key) restoreFocus = control
+        heading.append(control)
+        for (const group of section.groups) {
+          if (group.name) groups.append(element('h3', '', group.name))
+          const ul = element('ul')
+          ul.append(...group.rows.map((row) => drawRow(row, board.zone)))
+          groups.append(ul)
+        }
+        parts.push(heading, groups)
       }
     }
-    if (board && !board.stale && board.rows.length === 0) parts.push(element('p', 'muted', mode === 'ignored' ? '没有已忽略的待办' : mode === 'done' ? '最近没有完成的待办' : '没有未完成的待办'))
-    if (!board && !failure) parts.push(element('p', 'muted', '正在读取飞书任务…'))
+    if (board && !board.stale && !board.partial && visible.length === 0) parts.push(element('p', 'muted', mode === 'ignored' ? '没有已忽略的待办' : mode === 'done' ? '最近没有完成的待办' : '没有未完成的待办'))
     const scroller = document.scrollingElement
     const position = scroller?.scrollTop
     content.replaceChildren(...parts)
+    restoreFocus?.focus({ preventScroll: true })
     if (scroller && position !== undefined) scroller.scrollTop = position
   }
 
-  async function settings(initial?: '领取与会话') {
+  async function settings(initial?: '连接' | '清单与目录' | '工作方式', selectedProfile?: string, expectImport = false) {
     const popup = dialog('设置')
-    const tabs = ['项目目录', '编号', '领取与会话', '账号与范围', '工作指引'] as const
-    let tab: typeof tabs[number] = initial ?? '项目目录'
+    popup.node.classList.add('settings-dialog')
+    const tabs = ['连接', '清单与目录', '工作方式'] as const
+    let tab: typeof tabs[number] = initial ?? '连接'
     let data: Settings | undefined
     let draft: Account | undefined
-    let accountInput = ''
     let generation = 0
     let saving = false
+    let reloadRequired = false
     let agents: AgentCatalog | undefined
-    let loadingAgents = false
+    let loadingOptions = false
+    let selecting = false
+    let directories: ProfileCatalog | undefined
+    const identities = new Map<string, string>()
+    const expandedLists = new Set<string>()
+    const numberCatalogs = new Map<string, NumberFieldChoice[]>()
+    let dateOpen = false
+    let numberOpen = false
     const refreshing = new Set<string>()
-    const fieldRequests = requestVersions()
+    const fieldActions = new Set<string>()
+    let manualOpen = false
+    let manualName = ''
     const drafts = new Map<string, Account>()
     const agentSeen = new Set<string>()
     const baseline = new Map<string, string>()
@@ -654,27 +813,75 @@ function start(host: PageHost, root: HTMLElement): void {
     nav.append(...links)
     popup.body.append(nav, projectList)
     const save = button('保存并使用此账号', () => void saveDraft(), 'primary')
+    const reloadSettings = button('重新载入设置', () => {
+      popup.node.close()
+      void settings('连接', draft?.legacySource || expectImport ? undefined : draft?.profile)
+    })
+    popup.close.onclick = () => closeSettings()
+    popup.node.addEventListener('cancel', (event) => { event.preventDefault(); closeSettings() })
     popup.actions(save)
     popup.status.textContent = '正在读取设置…'
     present(popup)
     save.disabled = true
     try {
-      data = await host.call<Settings>('settings')
+      data = await host.call<Settings>('settings', selectedProfile ? { profile: selectedProfile } : {})
       if (!popup.node.open) return
       selectDraft(data.account)
-      if (!draft?.profile || !initial && data.legacy?.profile === draft.profile) tab = '账号与范围'
-      else if (!initial && !draft.onboarded && draft.revision) tab = draft.sessionField ? '工作指引' : '领取与会话'
       popup.status.textContent = data.legacyProblem
+      if (expectImport && !data.account.legacySource) {
+        reloadRequired = !data.account.revision
+        popup.status.textContent = reloadRequired ? LEGACY_SOURCE_CHANGED : '已载入其他窗口保存的设置，请核对。'
+      }
       render()
+      void refreshOptions()
     } catch (error) { popup.status.textContent = errorText('读取设置失败', error) }
 
-    async function refreshAgents() {
-      if (loadingAgents) return
-      loadingAgents = true
+    function discard(title: string, message: string, yes: string, action: () => void) {
+      const prompt = dialog(title)
+      prompt.body.append(element('p', '', message))
+      prompt.close.textContent = '继续编辑'
+      prompt.actions(button(yes, () => { prompt.node.close(); action() }, 'primary'))
+      present(prompt)
+    }
+    function closeSettings() {
+      if (saving) return
+      if ([...drafts.values()].some((item) => isDirty(item))) {
+        discard('放弃未保存的修改？', '已保存的档案设置会保留。', '放弃修改', () => popup.node.close())
+      } else popup.node.close()
+    }
+
+    function metadata(profile: string) { return directories?.entries.find((entry) => entry.profile === profile) }
+    function selectionProblem(account: Account) {
+      return profileSelectionProblem(account, directories, identities.get(account.profile))
+    }
+    function selectedIdentity(account: Account) {
+      return directories?.available ? metadata(account.profile)?.identity : undefined
+    }
+    async function refreshOptions() {
+      if (loadingOptions) return
+      loadingOptions = true
       render()
-      try { agents = await host.call<AgentCatalog>('list_agents', {}) }
-      catch (error) { agents = { choices: [], error: errorText('读取 Antumi 智能体失败', error) } }
-      finally { loadingAgents = false; if (popup.node.open) render() }
+      const [nextProfiles, nextAgents] = await Promise.all([
+        host.call<ProfileCatalog>('list_profiles').catch(() => ({available: false as const, reason: 'failed' as const, entries: [], problem: '飞书档案未能刷新，请重试。'})),
+        host.call<AgentCatalog>('list_agents').catch((error) => ({ choices: [], error: errorText('读取 Antumi 智能体失败', error) }))
+      ])
+      if (!popup.node.open) return
+      directories = !nextProfiles.available && nextProfiles.reason === 'failed'
+        ? { ...nextProfiles, entries: directories?.entries ?? [] } : nextProfiles
+      agents = nextAgents
+      loadingOptions = false
+      const profile = draft?.profile
+      const entry = profile ? metadata(profile) : undefined
+      if (profile && entry && !identities.has(profile)) {
+        identities.set(profile, entry.identity)
+        if (!selecting && entry.tokenStatus === 'valid' && !draft?.profileIdentity &&
+            (draft?.legacySource || !data?.profiles.includes(profile))) await previewAccount(profile)
+      }
+      if (!selecting && !profile && !data?.profiles.length && nextProfiles.available) {
+        const active = nextProfiles.entries.filter((entry) => entry.active)
+        if (active.length === 1 && active[0]?.tokenStatus === 'valid') await previewAccount(active[0].profile)
+      }
+      render()
     }
 
     function agentSelect(account: Account) {
@@ -684,7 +891,7 @@ function start(host: PageHost, root: HTMLElement): void {
       const available = choices.filter(({ issue }) => !issue)
       const missing = pref.agent && !choices.some(({ key }) => key === pref.agent)
       control.add(new Option('请选择智能体', ''))
-      if (missing) control.add(new Option(`${pref.agent} · 已保存，当前不可核实`, pref.agent))
+      if (missing) control.add(new Option(`${pref.agent} · 当前不可核实`, pref.agent))
       for (const saved of [false, true]) {
         const group = element('optgroup')
         group.label = saved ? '已保存的智能体' : '外部智能体'
@@ -697,7 +904,8 @@ function start(host: PageHost, root: HTMLElement): void {
         }
         if (group.children.length) control.append(group)
       }
-      if (named && !agentSeen.has(named) && !pref.agent && available.length === 1) {
+      if (named && !account.revision && !data?.profiles.includes(named) && !account.legacy && !agentSeen.has(named) && !pref.agent &&
+          available.length === 1 && (!directories?.available || account.profileIdentity)) {
         agentSeen.add(named)
         pref.agent = available[0]!.key
       }
@@ -707,70 +915,95 @@ function start(host: PageHost, root: HTMLElement): void {
     }
 
     function selectDraft(account: Account, replace = false) {
-      baseline.set(account.profile, JSON.stringify(account))
       const previous = drafts.get(account.profile)
-      draft = !replace && previous?.legacySource === account.legacySource && previous ? previous : structuredClone(account)
+      const changed = previous && (previous.legacySource !== account.legacySource || previous.profileIdentity !== account.profileIdentity ||
+        previous.revision !== account.revision)
+      const dirty = previous && isDirty(previous)
+      if (!replace && changed && dirty) {
+        draft = previous
+        return false
+      }
+      baseline.set(account.profile, JSON.stringify(account))
+      draft = !replace && previous && !changed ? previous : structuredClone(account)
       drafts.set(account.profile, draft)
-      accountInput = account.profile
+      const identity = metadata(account.profile)?.identity
+      if (identity && !identities.has(account.profile)) identities.set(account.profile, identity)
+      return true
     }
     function isDirty(account: Account, field?: 'session' | 'number') {
       const saved = baseline.get(account.profile)
       if (field !== 'session' || !saved) return saved !== JSON.stringify(account)
       return JSON.stringify({ ...account, prefs: { ...account.prefs, agent: (JSON.parse(saved) as Account).prefs.agent } }) !== saved
     }
-    async function previewAccount(value: string) {
+    async function previewAccount(value: string, byName = false, discardPrevious?: string) {
       if (!value.trim() || saving) return
       const mine = ++generation
-      const previous = draft?.profile
-      popup.status.textContent = '正在读取此账号的设置…'
-      try {
-        const next = await host.call<Settings>('settings', { profile: value, projects: false })
-        if (mine !== generation || !popup.node.open) return
-        data = { ...next, projects: data?.projects ?? [] }
-        selectDraft(next.account)
-        if (draft && !draft.onboarded) tab = !draft.revision || next.active !== draft.profile ? '项目目录' : draft.sessionField ? '工作指引' : '领取与会话'
-        popup.status.textContent = previous === draft?.profile ? '' : '已打开此账号的设置草稿'
-        render()
-      } catch (error) { if (mine === generation) popup.status.textContent = errorText('读取失败', error) }
-    }
-    async function refreshDirectories() {
-      if (!draft?.profile || refreshing.has(draft.profile) || saving) return
-      const named = draft.profile
-      refreshing.add(named)
-      popup.status.textContent = '正在刷新清单和分组…'
+      selecting = true
+      popup.status.textContent = '正在读取档案设置…'
       render()
       try {
-        const result = await host.call<Account>('refresh_lists', { profile: named, legacySource: draft.legacySource ?? null })
+        const entry = byName ? undefined : metadata(value)
+        const next = await host.call<Settings>('settings', { profile: value, projects: false, ...(byName ? { byName: true } : {}),
+          ...(entry?.tokenStatus === 'valid' ? { profileIdentity: entry.identity } : {}) })
+        if (mine !== generation || !popup.node.open) return
+        if (discardPrevious && discardPrevious !== next.account.profile) {
+          drafts.delete(discardPrevious)
+          baseline.delete(discardPrevious)
+        }
+        if (byName) { manualOpen = false; manualName = '' }
+        data = { ...next, projects: data?.projects ?? [] }
+        reloadRequired = !selectDraft(next.account)
+        popup.status.textContent = reloadRequired ? accessMessage(WRITE_ACCESS.settings_changed) : next.legacyProblem
+      } catch (error) { if (mine === generation) popup.status.textContent = errorText('读取失败', error) }
+      finally { if (mine === generation) { selecting = false; if (popup.node.open) render() } }
+    }
+    async function refreshDirectories() {
+      if (!draft?.profile || refreshing.has(draft.profile) || fieldActions.has(draft.profile) || saving || reloadRequired || selectionProblem(draft)) return
+      const currentDraft = draft
+      const fromRevision = currentDraft.revision
+      const named = currentDraft.profile
+      refreshing.add(named)
+      popup.status.textContent = '正在刷新清单与项目…'
+      render()
+      try {
+        const [result, projects] = await Promise.all([
+          host.call<Account>('refresh_lists', { profile: named, revision: currentDraft.revision, legacySource: currentDraft.legacySource ?? null,
+            ...(selectedIdentity(currentDraft) ? { profileIdentity: selectedIdentity(currentDraft) } : {}) }),
+          host.call<Settings>('settings', { profile: named }).then(({ projects }) => projects, () => null)
+        ])
+        if (!popup.node.open) return
+        if (projects && data) data.projects = projects
         const current = drafts.get(named)
-        if (current) {
-          if (current.legacySource !== result.legacySource) throw new Error('旧配置预览已变化，请重新打开账号设置')
-          const merged = mergeDraft(current, result)
+        if (acceptsFieldResult(currentDraft, fromRevision, current)) {
+          if (currentDraft.legacySource !== result.legacySource) throw new Error(LEGACY_SOURCE_CHANGED)
+          const merged = mergeDraft(currentDraft, result)
           drafts.set(named, merged)
           baseline.set(named, JSON.stringify(result))
-          if (draft?.profile === named) { draft = merged; popup.status.textContent = '已刷新清单和分组' }
+          if (profile === named && result.revision !== fromRevision) {
+            switchTo(named, true)
+            void refresh()
+          }
+          if (draft?.profile === named) { draft = merged; popup.status.textContent = projects ? '已刷新清单与项目' : '已刷新清单，项目目录未能刷新' }
         }
-      } catch (error) { if (draft?.profile === named) popup.status.textContent = errorText('清单未刷新，保留当前目录与草稿', error) }
+      } catch (error) {
+        if (draft?.profile === named) {
+          reloadRequired = reason(error).includes(WRITE_ACCESS.settings_changed.message) || reason(error).includes(LEGACY_SOURCE_CHANGED)
+          popup.status.textContent = errorText('清单未刷新，保留当前目录与草稿', error)
+        }
+      }
       finally { refreshing.delete(named); if (popup.node.open && draft?.profile === named) render() }
     }
-    async function refreshProjects() {
-      popup.status.textContent = '正在读取 Antumi 项目…'
-      try {
-        const updated = await host.call<Settings>('settings', draft?.profile ? { profile: draft.profile } : {})
-        if (data) data.projects = updated.projects
-        popup.status.textContent = '已刷新 Antumi 项目'
-        render()
-      } catch (error) { popup.status.textContent = errorText('读取项目失败', error) }
-    }
     async function saveDraft() {
-      if (!draft?.profile || saving || refreshing.has(draft.profile)) return
+      if (!draft?.profile || saving || selecting || loadingOptions || reloadRequired || refreshing.has(draft.profile) ||
+          fieldActions.has(draft.profile) || selectionProblem(draft)) return
       saving = true
       popup.busy(true)
       save.disabled = true
       try {
         const before = draft
-        const initial = !before.onboarded && (!before.revision || data?.active !== before.profile)
-        const done = !initial && !before.onboarded && Boolean(before.sessionField) && tab === '工作指引'
-        const saved = await host.call<Account>('save_settings', { draft: { ...before, ...(done ? { onboarded: true } : {}) } })
+        const identity = selectedIdentity(before)
+        const saved = await host.call<Account>('save_settings', { draft: { ...before, ...(before.sessionField ? { onboarded: true } : {}) },
+          ...(before.legacySource ? { confirmLegacyImport: true } : {}), ...(identity ? { profileIdentity: identity } : {}) })
         selectDraft(saved, true)
         if (data) {
           data.active = saved.profile
@@ -778,13 +1011,16 @@ function start(host: PageHost, root: HTMLElement): void {
           if (!data.profiles.includes(saved.profile)) data.profiles.push(saved.profile)
           if (data.legacy?.profile === saved.profile) data.legacy = null
         }
-        switchTo(saved.profile)
-        popup.status.textContent = '已保存设置'
-        void refresh()
-        if (initial && !saved.sessionField) { tab = '领取与会话'; void discoverSession(saved) }
-        else if (initial) tab = '工作指引'
-      } catch (error) { popup.status.textContent = errorText('保存失败', error) }
-      finally { saving = false; popup.busy(false); render() }
+        switchTo(saved.profile, true)
+        popup.node.close()
+        say(before.legacySource ? '已导入旧版设置。可回到原会话重新发起操作。' : '已保存设置')
+        void refresh(true)
+      } catch (error) {
+        const message = reason(error)
+        reloadRequired = message.includes(LEGACY_SOURCE_CHANGED) || message.includes(WRITE_ACCESS.settings_changed.message)
+        popup.status.textContent = errorText('保存失败', error)
+      }
+      finally { saving = false; popup.busy(false); if (popup.node.open) render() }
     }
     function verify(text: string, onYes: () => Promise<void>) {
       const request = dialog('确认飞书写入')
@@ -796,25 +1032,41 @@ function start(host: PageHost, root: HTMLElement): void {
       request.actions(yes)
       present(request)
     }
-    async function discoverSession(current: Account) {
-      if (current.profile !== data?.active || isDirty(current, 'session')) { popup.status.textContent = '请先保存此账号的设置'; return }
-      const named = current.profile
-      popup.status.textContent = '正在查找「Antumi 会话」字段…'
+    async function fieldAction<T>(current: Account, method: string, args: Record<string, unknown>, apply: (result: T) => void, kind?: 'session' | 'number') {
+      const { profile: named, revision: expected } = current
+      if (!popup.node.open || !acceptsFieldResult(current, expected, draft) || saving || reloadRequired ||
+          refreshing.has(named) || fieldActions.has(named)) return
+      if (selectionProblem(current) || (kind && (current.profile !== data?.active || isDirty(current, kind)))) {
+        popup.status.textContent = '请先保存并核对档案设置'
+        return
+      }
+      const identity = selectedIdentity(current)
+      fieldActions.add(named)
+      popup.status.textContent = '正在处理字段…'
+      render()
       try {
-        const updated = await host.call<Account>('discover_session', { profile: named })
-        if (!popup.node.open) return
-        const present = drafts.get(named)
-        if (present) {
-          const merged = mergeDraft(present, updated)
-          drafts.set(named, merged)
-          baseline.set(named, JSON.stringify(updated))
-          if (draft?.profile === named) draft = merged
+        const result = await host.call<T>(method, { ...args, profile: named, revision: expected, ...(identity ? { profileIdentity: identity } : {}) })
+        if (popup.node.open && acceptsFieldResult(current, expected, draft)) apply(result)
+      } catch (error) {
+        if (popup.node.open && acceptsFieldResult(current, expected, draft)) {
+          reloadRequired = reason(error).includes(WRITE_ACCESS.settings_changed.message)
+          popup.status.textContent = errorText('字段操作失败', error)
         }
-        if (draft?.profile !== named) return
-        popup.status.textContent = updated.sessionField ? '已找到「Antumi 会话」字段' : '请为需要领取任务的清单准备「Antumi 会话」字段'
-        if (updated.sessionField && !updated.onboarded) tab = '工作指引'
-        render()
-      } catch (error) { if (draft?.profile === named) popup.status.textContent = errorText('字段查找失败', error) }
+      } finally {
+        fieldActions.delete(named)
+        if (popup.node.open && draft?.profile === named) render()
+      }
+    }
+    function applySessionField(current: Account, updated: Account) {
+      if (updated.profile !== current.profile || updated.profileIdentity !== current.profileIdentity ||
+          updated.revision < current.revision || updated.revision > current.revision + 1) return
+      draft = mergeDraft(current, updated)
+      drafts.set(current.profile, draft)
+      baseline.set(current.profile, JSON.stringify(updated))
+      popup.status.textContent = updated.sessionField ? '已找到「Antumi 会话」字段' : '未找到会话字段，可在「清单与目录」选择目标清单并确认创建。'
+    }
+    function discoverSession(current: Account) {
+      return fieldAction<Account>(current, 'discover_session', {}, (updated) => applySessionField(current, updated), 'session')
     }
     function pathOptions(value?: string | null): [string, string][] {
       const projects = [...(data?.projects ?? [])]
@@ -824,140 +1076,248 @@ function start(host: PageHost, root: HTMLElement): void {
     function render() {
       if (!draft || !data) return
       const current = draft
-      links.forEach((control, index) => control.setAttribute('aria-pressed', String(tabs[index] === tab)))
+      links.forEach((control, index) => {
+        control.setAttribute('aria-pressed', String(tabs[index] === tab))
+        control.disabled = tab !== tabs[index] && !current.profile && index !== 0
+      })
+      const blocked = current.profile && selectionProblem(current)
+      save.disabled = !current.profile || Boolean(blocked) || selecting || loadingOptions || saving || reloadRequired ||
+        refreshing.has(current.profile) || fieldActions.has(current.profile)
+      save.textContent = current.legacySource ? '确认导入并保存' : '保存并使用此档案'
+      popup.actions(...(reloadRequired ? [reloadSettings, save] : [save]))
       const parts: HTMLElement[] = []
-      save.disabled = !current.profile || saving || refreshing.has(current.profile)
-      if (!current.onboarded) {
-        const first = !current.revision || data.active !== current.profile
-        save.textContent = first ? '保存账号与目录' : current.sessionField && tab === '工作指引' ? '完成设置' : '保存设置'
-        parts.push(element('p', 'sub', first ? '第 1 步 · 选择账号并匹配项目目录' : current.sessionField ? '第 3 步 · 选择工作指引' : '第 2 步 · 准备「Antumi 会话」字段'))
-      } else save.textContent = '保存并使用此账号'
       if (data.preferencesProblem) parts.push(element('p', 'sub late', data.preferencesProblem))
-      if (!current.profile && tab !== '账号与范围') {
-        parts.push(element('p', 'sub', '请先在「账号与范围」填写飞书 CLI profile。'))
-      } else if (tab === '项目目录') {
-        const bar = element('div', 'filters')
-        const reload = button(refreshing.has(current.profile) ? '刷新清单中…' : '刷新清单', () => void refreshDirectories())
-        reload.disabled = refreshing.has(current.profile)
-        bar.append(reload, button('刷新 Antumi 项目', () => void refreshProjects()))
-        parts.push(bar)
-        for (const list of current.lists) {
-          const block = element('section', 'directory')
-          const status = list.missing ? ' · 待核实' : list.hidden ? ' · 已隐藏' : !list.path ? ' · 未绑定' : ''
-          block.append(element('h3', '', list.name + status), label('项目目录', select([['', '暂不绑定'], ...pathOptions(list.path)], list.path ?? '', (path) => { list.path = path || null; delete list.legacyFolder; render() })),
-            label('隐藏清单', check(list.hidden, (value) => { list.hidden = value; render() })))
-          for (const group of list.groups) {
-            const chosen = group.path === undefined ? '' : group.path === null ? 'none' : group.path
-            block.append(label(`${group.name}${group.missing ? ' · 待核实' : ''}`, select([['', '继承清单目录'], ['none', '暂不绑定'], ...pathOptions(group.path)], chosen, (value) => {
-              if (value === '') delete group.path
-              else group.path = value === 'none' ? null : value
-            })))
-          }
-          parts.push(block)
-        }
-      } else if (tab === '账号与范围') {
-        const accountRow = element('div', 'form')
-        if (data.profiles.length) accountRow.append(label('已有账号', select([['', '选择账号'], ...data.profiles.map((value): [string, string] => [value, value])], current.profile, (value) => void previewAccount(value))))
-        accountRow.append(label('飞书 CLI profile', input(accountInput, (value) => { accountInput = value }, '输入已登录的 profile 名称')), button('打开账号设置', () => void previewAccount(accountInput)))
-        accountRow.append(element('p', 'sub', '选择已有账号，或输入已知的飞书 CLI profile 后打开账号设置。随后在「项目目录」刷新清单。目录来自 Antumi 已使用的项目。'))
-        parts.push(accountRow)
-        if (data.legacy?.profile === current.profile) {
-          parts.push(element('p', 'sub', '0.3 配置预览。保存后沿用原账号、清单目录、关联字段、智能体和领取偏好。可在「领取与会话」切换此账号新建会话使用的智能体。'), element('p', 'sub', '请在下方选择需要继续跨项目显示的清单。'))
-        }
-        if (current.profile) {
-          parts.push(label('截止时间时区', input(current.prefs.zone, (value) => { current.prefs.zone = value.trim() }, '留空跟随系统')))
-          for (const list of current.lists) parts.push(label(`跨项目显示 · ${list.name}`, check(current.prefs.extra.includes(list.id), (value) => {
-            current.prefs.extra = value ? [...new Set([...current.prefs.extra, list.id])] : current.prefs.extra.filter((id) => id !== list.id)
-          })))
-        }
-      } else if (tab === '领取与会话') {
-        const pref = current.prefs
-        if (!agents && !loadingAgents) queueMicrotask(() => { if (popup.node.open && !agents && tab === '领取与会话') void refreshAgents() })
-        parts.push(label('新会话使用', agentSelect(current)), button(loadingAgents ? '读取智能体…' : '刷新智能体', () => void refreshAgents(), 'bare'),
-          element('p', 'sub', agents?.error || '使用 Antumi 提供的选项。保存后应用于此账号的新会话。已建或待核实的会话使用原配置。'),
-          label('自动开工', check(pref.start, (value) => { pref.start = value })), label('会话名随任务进度更新', check(pref.prefix, (value) => { pref.prefix = value })),
-          label('领取成功后发送通知', check(pref.notify, (value) => { pref.notify = value })),
-          label('自动归档', select([['0', '关闭'], ['7', '7 天'], ['14', '14 天'], ['30', '30 天']], String(pref.archive), (value) => { pref.archive = Number(value) as typeof pref.archive })),
-          label('最近完成范围', select([['7', '7 天'], ['30', '30 天'], ['90', '90 天']], String(pref.recent), (value) => { pref.recent = Number(value) as typeof pref.recent })))
-        if (pref.archive && data.archiveProblem) parts.push(element('p', 'sub late', data.archiveProblem))
-        parts.push(element('p', 'sub', current.sessionField ? '已找到「Antumi 会话」字段' : '尚未找到「Antumi 会话」字段'),
-          button('查找会话字段', () => void discoverSession(current)))
-        const allow = button('确认关联字段', () => {
-          if (current.profile !== data?.active || isDirty(current, 'session')) { popup.status.textContent = '请先保存此账号的设置'; return }
-          verify('把会话标题和 ID 写入「Antumi 会话」字段。有权查看该字段的人可见关联信息。', async () => {
-            await host.call('confirm_session', { profile: current.profile, confirm: true })
-            popup.status.textContent = '已确认会话关联字段'
-          })
-        })
-        if (current.sessionField) parts.push(allow)
-        parts.push(...current.lists.filter((list) => !list.hidden && !list.missing).map((list) => fieldButton(current, list, 'session')))
-      } else if (tab === '工作指引') {
-        const template = current.prefs.guide === guides.align ? 'align' : current.prefs.guide === guides.direct ? 'direct' : 'custom'
-        const editor = textarea(current.prefs.guide, (text) => { current.prefs.guide = text })
-        parts.push(label('全局指引模板', select([['direct', '直接开工'], ['align', '先对齐再开工'], ['custom', '自己写']], template, (value) => {
-          current.prefs.guide = guides[value as keyof typeof guides]
-          editor.value = current.prefs.guide
-        })), label('全局工作指引', editor))
-        for (const list of current.lists) {
-          const block = element('section', 'directory')
-          block.append(element('h3', '', list.name), label('继承全局指引', check(list.guide === undefined, (inherit) => {
-            if (inherit) delete list.guide
-            else list.guide = current.prefs.guide
-            render()
-          })))
-          if (list.guide !== undefined) block.append(label('清单工作指引', textarea(list.guide, (text) => { list.guide = text })))
-          parts.push(block)
-        }
-      } else {
-        const pref = current.prefs
-        for (const item of data.numberingProblems) parts.push(element('p', 'late', [item.task, item.reason].filter(Boolean).join(' ')))
-        parts.push(label('启用清单编号', check(pref.numbering, (value) => { pref.numbering = value; render() })),
-          label('跨清单时评论记录旧编号', check(pref.oldNumberComment, (value) => { pref.oldNumberComment = value })),
-          label('定时补号', select([['0', '仅手动'], ['30', '每 30 分钟'], ['120', '每 2 小时'], ['1440', '每天']], String(pref.interval), (value) => { pref.interval = Number(value) as typeof pref.interval })))
-        for (const list of current.lists.filter((item) => !item.hidden && !item.missing)) {
-          parts.push(label(`${list.name} · 数字字段 GUID`, input(list.numberField, (value) => { list.numberField = value })))
-          if (pref.numbering) parts.push(fieldButton(current, list, 'number'))
-        }
-        if (pref.numbering) parts.push(button('补号', () => {
-          if (current.profile !== data?.active || isDirty(current)) { popup.status.textContent = '请先保存此账号的设置'; return }
-          verify('为符合条件的待办补写已配置的飞书数字字段，并授权相同字段按当前设置定时补号。', async () => {
-            const result = await host.call<{ written: number; errors: { task: string; reason: string }[] }>('number_tasks', { profile: current.profile, confirm: true })
-            popup.status.textContent = `已补号 ${result.written} 条。${result.errors.map(({ task, reason }) => `${task} ${reason}`).join('。')}`
-            void refresh()
-          })
-        }))
-      }
+      if (tab === '连接') parts.push(...renderConnection(current))
+      if (tab === '清单与目录') parts.push(...renderLists(current))
+      if (tab === '工作方式') parts.push(...renderWorkflow(current))
       projectList.replaceChildren(...parts)
+    }
+
+    function renderConnection(current: Account) {
+      const named = current.profile
+      const known = new Set(data?.profiles)
+      const ids = new Set([...known, ...(directories?.entries.map(({ profile }) => profile) ?? [])])
+      if (named) ids.add(named)
+      const opts: [string, string][] = [['', '请选择飞书档案']]
+      const token = { valid: '登录有效', expired: '登录过期', missing: '缺少登录', unknown: '登录状态未核实' }
+      for (const profile of ids) {
+        const info = metadata(profile)
+        const origin = profile === data?.legacy?.profile ? '可导入' : known.has(profile) ? '已保存' : ''
+        const status = info ? [info.active ? '活动' : '非活动', token[info.tokenStatus]] : ['登录状态未核实']
+        opts.push([profile, [info?.label ?? profile, origin, ...status].filter(Boolean).join(' · ')])
+      }
+      function choose(value: string, byName = false) {
+        if (!value.trim()) return
+        if (value.trim() === named) {
+          if (byName) { manualOpen = false; manualName = ''; render() }
+          return
+        }
+        if (named && isDirty(current)) {
+          discard('切换档案？', '切换会放弃当前档案的未保存修改。', '放弃并切换', () => void previewAccount(value, byName, named))
+        } else void previewAccount(value, byName)
+      }
+      const picker = select(opts, named, (value) => {
+        picker.value = named
+        choose(value)
+      })
+      picker.disabled = selecting || loadingOptions || saving || !ids.size
+      const reload = button(loadingOptions ? '正在刷新选项…' : '刷新选项', () => void refreshOptions(), 'bare')
+      reload.disabled = loadingOptions || saving
+      const parts: HTMLElement[] = [element('h3', '', '档案与智能体'), label('飞书档案', picker), reload]
+      if (directories?.problem) parts.push(element('p', 'sub', directories.problem))
+      if (allowsProfileByName(directories)) {
+        const manual = element('details')
+        manual.open = manualOpen
+        manual.ontoggle = () => { if (manual.isConnected) manualOpen = manual.open }
+        const form = element('form')
+        const name = input(manualName, (value) => { manualName = value })
+        name.required = true
+        name.maxLength = 128
+        name.autocomplete = 'off'
+        const load = element('button', '', '载入草稿')
+        load.type = 'submit'
+        load.disabled = selecting || saving || loadingOptions
+        form.onsubmit = (event) => { event.preventDefault(); if (!load.disabled) choose(manualName, true) }
+        form.append(label('档案名称', name), load)
+        manual.append(element('summary', '', '按名称添加已有档案'), form)
+        parts.push(manual)
+      }
+      if (directories?.available && !ids.size) parts.push(element('p', 'sub', '未发现飞书档案。请在受信环境准备档案后刷新。'))
+      if (named) {
+        parts.push(label('新会话使用', agentSelect(current)))
+        if (agents?.error) parts.push(element('p', 'sub late', agents.error))
+        const blocked = selectionProblem(current)
+        if (blocked) parts.push(element('p', 'sub late', blocked))
+        if (current.sessionField) parts.push(element('p', 'sub', '已配置「Antumi 会话」字段'))
+        else if (current.revision && !blocked) {
+          const find = button('查找会话字段', () => void discoverSession(current))
+          find.disabled = fieldActions.has(named) || refreshing.has(named) || reloadRequired
+          parts.push(find)
+        }
+        else parts.push(element('p', 'sub', '保存档案后可查找会话字段。'))
+        if (current.legacySource) parts.push(legacyReview(current))
+      }
+      return parts
+    }
+
+    function legacyReview(current: Account) {
+      const prefs = current.prefs
+      const flag = (active: boolean) => active ? '开启' : '关闭'
+      const panel = element('section', 'directory')
+      panel.append(element('h3', '', '核对旧版设置'), element('p', '', '旧版设置尚未保存，当前只读。确认只保存本地设置。'),
+        element('p', '', `自动开工 ${flag(prefs.start)} · 自动归档 ${prefs.archive ? `${prefs.archive} 天` : '关闭'} · 领取通知 ${flag(prefs.notify)} · 进度改名 ${flag(prefs.prefix)}`),
+        element('p', '', `清单编号 ${flag(prefs.numbering)} · 定时补号 ${prefs.numbering && prefs.interval ? `每 ${prefs.interval} 分钟` : '关闭'} · 旧号评论 ${flag(prefs.numbering && prefs.oldNumberComment)}`))
+      const items = element('ul')
+      for (const list of current.lists) {
+        const entry = element('li', '', `${list.name} · ${list.path ?? list.legacyFolder ?? '暂不绑定'}${list.hidden ? ' · 已隐藏' : ''}${list.missing ? ' · 待核实' : ''}`)
+        if (list.groups.length) {
+          const groups = element('ul')
+          for (const group of list.groups) groups.append(element('li', '', `${group.name} · ${group.path === undefined ? '继承清单目录' : group.path ?? '暂不绑定'}`))
+          entry.append(groups)
+        }
+        items.append(entry)
+      }
+      panel.append(items, element('p', 'sub', '可先在「清单与目录」或「工作方式」调整，再确认导入。'))
+      return panel
+    }
+
+    function renderLists(current: Account) {
+      const reload = button(refreshing.has(current.profile) ? '正在刷新…' : '刷新清单与项目', () => void refreshDirectories())
+      reload.disabled = !current.profile || refreshing.has(current.profile) || fieldActions.has(current.profile) || reloadRequired || Boolean(selectionProblem(current))
+      const parts: HTMLElement[] = [reload]
+      if (!current.lists.length) parts.push(element('p', 'sub', '尚未加载清单。'))
+      for (const list of current.lists) {
+        const key = JSON.stringify([current.profile, list.id])
+        const block = element('section', 'directory')
+        const details = element('div', 'settings-list-detail')
+        const expand = button(list.name + (list.missing ? ' · 待核实' : ''), () => {
+          details.hidden = !details.hidden
+          if (details.hidden) expandedLists.delete(key)
+          else expandedLists.add(key)
+          expand.setAttribute('aria-expanded', String(!details.hidden))
+        }, 'list-expand')
+        details.hidden = !expandedLists.has(key)
+        expand.setAttribute('aria-expanded', String(!details.hidden))
+        const row = element('div', 'settings-columns')
+        row.append(expand)
+        const directory = select([['', list.legacyFolder ? '旧目录名 ' + list.legacyFolder : '暂不绑定'], ...pathOptions(list.path)], list.path ?? '', (path) => {
+          list.path = path || null
+          delete list.legacyFolder
+        })
+        directory.disabled = list.hidden
+        row.append(label('项目目录', directory), label('在会话中显示', select([['project','匹配项目'],['all','所有项目'],['hidden','隐藏']],
+          list.hidden ? 'hidden' : current.prefs.extra.includes(list.id) ? 'all' : 'project', (value) => {
+            list.hidden = value === 'hidden'
+            if (!list.hidden) current.prefs.extra = value === 'all' ? [...new Set([...current.prefs.extra, list.id])] : current.prefs.extra.filter((id) => id !== list.id)
+            directory.disabled = list.hidden
+          })))
+        block.append(row, details)
+        for (const group of list.groups) {
+          const chosen = group.path === undefined ? '' : group.path === null ? 'none' : group.path
+          details.append(label(group.name + (group.missing ? ' · 待核实' : ''), select([['', '继承清单目录'], ['none', '暂不绑定'], ...pathOptions(group.path)], chosen, (value) => {
+            if (value === '') delete group.path
+            else group.path = value === 'none' ? null : value
+          })))
+        }
+        const editor = label('清单工作指引', textarea(list.guide ?? current.prefs.guide, (value) => { list.guide = value }))
+        editor.hidden = list.guide === undefined
+        details.append(label('继承全局工作指引', check(list.guide === undefined, (inherit) => {
+          if (inherit) delete list.guide
+          else list.guide = current.prefs.guide
+          editor.querySelector('textarea')!.value = list.guide ?? current.prefs.guide
+          editor.hidden = inherit
+        })), editor)
+        if (current.prefs.numbering) details.append(...numberControls(current, list))
+        if (current.revision && !list.missing && !list.hidden) {
+          details.append(fieldButton(current, list, 'session'))
+        }
+        parts.push(block)
+      }
+      return parts
+    }
+
+    function numberControls(current: Account, list: Directory): HTMLElement[] {
+      const key = JSON.stringify([current.profile, current.revision, list.id])
+      const parts: HTMLElement[] = []
+      const choices = numberCatalogs.get(key)
+      if (choices) {
+        const opts: [string, string][] = [['', '不编号'], ...choices.map((item, index): [string, string] => [
+          item.id, choices.some((other) => other.id !== item.id && other.name === item.name) ? item.name + ' · ' + (index + 1) : item.name
+        ])]
+        if (list.numberField && !choices.some(({ id }) => id === list.numberField)) opts.push([list.numberField, '已配置字段 · 待核实'])
+        parts.push(label('编号字段', select(opts, list.numberField, (id) => { list.numberField = id })))
+      } else parts.push(element('p', 'sub', list.numberField ? '已配置编号字段' : '未配置编号字段'))
+      if (!current.revision || list.missing || list.hidden) return parts
+      const find = button('查找数字字段', () => {
+        void fieldAction<NumberFieldChoice[]>(current, 'number_fields', { list: list.id }, (fields) => {
+          numberCatalogs.set(key, fields)
+          popup.status.textContent = fields.length ? '请选择数字字段' : '未找到数字字段'
+        })
+      })
+      find.disabled = fieldActions.has(current.profile) || Boolean(selectionProblem(current)) || reloadRequired
+      parts.push(find)
+      if (choices && !list.numberField) parts.push(fieldButton(current, list, 'number'))
+      return parts
+    }
+
+    function renderWorkflow(current: Account) {
+      const pref = current.prefs
+      const template = select([['direct','直接开工'],['align','先对齐再开工'],['custom','自己写']],
+        pref.guide === guides.align ? 'align' : pref.guide === guides.direct ? 'direct' : 'custom', (value) => {
+          pref.guide = guides[value as keyof typeof guides]
+          editor.value = pref.guide
+        })
+      const editor = textarea(pref.guide, (value) => { pref.guide = value; template.value = 'custom' })
+      const parts: HTMLElement[] = [label('工作指引模板', template), label('全局工作指引', editor),
+        label('自动开工', check(pref.start, (value) => { pref.start = value })),
+        label('会话名随任务进度更新', check(pref.prefix, (value) => { pref.prefix = value })),
+        label('领取成功后发送通知', check(pref.notify, (value) => { pref.notify = value })),
+        label('自动归档', select([['0','关闭'],['7','7 天'],['14','14 天'],['30','30 天']], String(pref.archive), (value) => { pref.archive = Number(value) as typeof pref.archive }))]
+      if (pref.archive && data?.archiveProblem) parts.push(element('p', 'sub late', data.archiveProblem))
+      const dates = element('details')
+      dates.open = dateOpen
+      dates.ontoggle = () => { if (dates.isConnected) dateOpen = dates.open }
+      dates.append(element('summary', '', '日期与范围'),
+        label('最近完成范围', select([['7','7 天'],['30','30 天'],['90','90 天']], String(pref.recent), (value) => { pref.recent = Number(value) as typeof pref.recent })),
+        label('截止时间时区', input(pref.zone, (value) => { pref.zone = value.trim() }, '留空跟随系统')))
+      const numbers = element('details')
+      numbers.open = numberOpen
+      numbers.ontoggle = () => { if (numbers.isConnected) numberOpen = numbers.open }
+      numbers.append(element('summary', '', '任务编号'),
+        label('启用清单编号', check(pref.numbering, (value) => { pref.numbering = value; numberOpen = true; render() })))
+      if (pref.numbering) {
+        numbers.append(label('跨清单时评论记录旧编号', check(pref.oldNumberComment, (value) => { pref.oldNumberComment = value })),
+          label('定时补号', select([['0','仅手动'],['30','每 30 分钟'],['120','每 2 小时'],['1440','每天']], String(pref.interval), (value) => { pref.interval = Number(value) as typeof pref.interval })),
+          button('选择清单与字段', () => { tab = '清单与目录'; render() }, 'bare'))
+        if (current.revision) numbers.append(button('补号', () => {
+          if (current.profile !== data?.active || isDirty(current) || selectionProblem(current)) { popup.status.textContent = '请先保存并核对档案设置'; return }
+          verify('为符合条件的待办补写已配置的数字字段，并授权相同字段按当前设置定时补号。', () =>
+            fieldAction<{ written: number; errors: { task: string; reason: string }[] }>(current, 'number_tasks', { confirm: true }, (result) => {
+              popup.status.textContent = `已补号 ${result.written} 条。${result.errors.map(({ task, reason }) => `${task} ${reason}`).join('。')}`
+              void refresh(true)
+            }, 'number'))
+        }))
+        for (const item of data?.numberingProblems ?? []) numbers.append(element('p', 'late', [item.task, item.reason].filter(Boolean).join(' ')))
+      }
+      return parts.concat(dates, numbers)
     }
     function fieldButton(current: Account, list: Directory, kind: 'session' | 'number') {
       const name = kind === 'session' ? 'Antumi 会话' : 'Antumi 编号'
-      return button(`${list.name} · 准备${name}字段`, () => {
-        if (current.profile !== data?.active || isDirty(current, kind)) { popup.status.textContent = '请先保存此账号的设置'; return }
-        verify(`在飞书清单「${list.name}」核对或创建「${name}」字段。已有会话字段会加入此清单。`, async () => {
-          const named = current.profile
-          const requestIsCurrent = fieldRequests.begin(JSON.stringify([named, list.id, kind]))
-          const before = list.numberField
-          const result = await host.call<{ account?: Account; guid?: string }>('setup_field', { profile: named, list: list.id, kind, confirm: true })
-          if (!requestIsCurrent() || !popup.node.open) return
-          const latest = drafts.get(named)
-          if (!latest) return
-          if (kind === 'session' && result.account?.profile === named && result.account.revision >= latest.revision) {
-            const merged = mergeDraft(latest, result.account)
-            drafts.set(named, merged)
-            baseline.set(named, JSON.stringify(result.account))
-            if (draft?.profile === named) {
-              draft = merged
-              if (!merged.onboarded && tab === '领取与会话') tab = '工作指引'
+      const prepare = button(`${list.name} · 准备${name}字段`, () => {
+        if (current.profile !== data?.active || isDirty(current, kind) || selectionProblem(current)) { popup.status.textContent = '请先保存并核对档案设置'; return }
+        const before = list.numberField
+        verify(`在飞书清单「${list.name}」核对或创建「${name}」字段。已有会话字段会加入此清单。`, () =>
+          fieldAction<{ account?: Account; guid?: string }>(current, 'setup_field', { list: list.id, kind, confirm: true }, (result) => {
+            if (kind === 'session' && result.account) applySessionField(current, result.account)
+            else if (result.guid && list.numberField === before) {
+              list.numberField = result.guid
+              numberCatalogs.delete(JSON.stringify([current.profile, current.revision, list.id]))
+              popup.status.textContent = '已准备编号字段，保存后生效'
             }
-          } else if (result.guid) {
-            const target = latest.lists.find((item) => item.id === list.id)
-            if (target && target.numberField === before) target.numberField = result.guid
-          }
-          if (draft?.profile !== named) return
-          popup.status.textContent = kind === 'session' ? '已准备会话字段' : '已准备编号字段，保存后生效'
-          render()
-        })
+          }, kind))
       })
+      prepare.disabled = fieldActions.has(current.profile) || refreshing.has(current.profile) || reloadRequired
+      return prepare
     }
   }
 

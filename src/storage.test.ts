@@ -205,7 +205,7 @@ it('先保存其他账号仍可导入旧账号，导入后旧 JSON 删除也不�
     expect(view.legacy).toMatchObject({ profile: legacy.profile, sessionField: legacy.session_field })
     expect(view.account.lists[0]).toMatchObject({ path: '/work/a', groups: [{ id: 'G1' }] })
     view.account.prefs.guide = '更新后的合成指引'
-    await made.page('save_settings', { draft: view.account })
+    await made.page('save_settings', { draft: view.account, confirmLegacyImport: true })
     unlinkSync(file)
     const calls = legacyReads
     expect((await made.page<Settings>('settings')).legacy).toBeNull()
@@ -225,7 +225,7 @@ it('旧读取器拒绝访问时保留已配置账号，并给出手动设置入�
   const made = setup({ legacyReader })
   const view = await made.page<Settings>('settings')
   expect(view.account.profile).toBe('fixture')
-  expect(view.legacyProblem).toContain('填写飞书 profile')
+  expect(view.legacyProblem).toContain('刷新档案选项')
   expect((await made.page<Board>('list')).profile).toBe('fixture')
   await made.page('save_settings', { draft: view.account })
   const fresh = setup({ first: null, legacyReader })
@@ -304,7 +304,7 @@ it.each(['removed', 'replaced', 'denied', 'malformed', 'other-profile'] as const
   if (scenario === 'denied') denied = true
   if (scenario === 'malformed') source!.lists['清单一']!.sections = 'fake' as unknown as Record<string, string>
   const draft = scenario === 'other-profile' ? { ...refreshed, profile: 'other-profile' } : refreshed
-  await expect(made.page('save_settings', { draft })).rejects.toThrow('重新打开账号设置')
+  await expect(made.page('save_settings', { draft, confirmLegacyImport: true })).rejects.toThrow('重新打开账号设置')
   expect(made.local.get('v4:active')).toBeUndefined()
   expect(made.local.keys('v4:account:')).toEqual([])
   expect(made.local.get('v4:migration:todo-flow-imported')).toBeUndefined()
@@ -313,8 +313,10 @@ it.each(['removed', 'replaced', 'denied', 'malformed', 'other-profile'] as const
   source.session_field = 'newly-previewed-field'
   const fresh = await made.page<Settings>('settings')
   expect(fresh.account.sessionField).toBe('newly-previewed-field')
-  const [a,b] = await Promise.allSettled([made.page('save_settings', { draft: fresh.account }), made.page('save_settings', { draft: fresh.account })])
+  const request = { draft: fresh.account, confirmLegacyImport: true }
+  const [a,b] = await Promise.allSettled([made.page('save_settings', request), made.page('save_settings', request)])
   expect([a,b].filter(({ status }) => status === 'fulfilled')).toHaveLength(1)
+  expect([a,b].find(({ status }) => status === 'rejected')).toMatchObject({ reason: expect.objectContaining({ message: expect.stringContaining('其他窗口更新') }) })
   expect((await made.page<Settings>('settings')).account.sessionField).toBe(source.session_field)
 })
 
@@ -337,7 +339,7 @@ it('即使旧配置在保存调用内部、锁内复核前才改变，也不能�
     return { ...legacy, session_field: 'field-changed-during-save' }
   } })
   const view = await made.page<Settings>('settings')
-  await expect(made.page('save_settings', { draft: view.account })).rejects.toThrow('重新打开账号设置')
+  await expect(made.page('save_settings', { draft: view.account, confirmLegacyImport: true })).rejects.toThrow('重新打开账号设置')
   expect(reads).toBe(3)
   expect(made.local.get('v4:active')).toBeUndefined()
   expect(made.local.keys('v4:account:')).toEqual([])

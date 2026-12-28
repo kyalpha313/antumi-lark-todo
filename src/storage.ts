@@ -140,6 +140,23 @@ export function storage({ dataDir }: Pick<LocalContext, 'dataDir'>) {
     },
     set(key: string, value: Value): void { setMany([[key, value]]) },
     setMany,
+    update(key: string, change: (previous: Value | undefined) => Value,
+      retention?: { prefix: string; since: number; limit: number }): Value {
+      return write((db) => {
+        const found = db.prepare('SELECT value FROM state WHERE key = ?').get(key)
+        const value = change(found ? JSON.parse(String(found.value)) as Value : undefined)
+        db.prepare('INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+          .run(key, JSON.stringify(value))
+        if (retention) {
+          const { prefix, since, limit } = retention
+          db.prepare(`DELETE FROM state WHERE substr(key, 1, ?) = ? AND key NOT IN (
+            SELECT key FROM state WHERE substr(key, 1, ?) = ? AND json_extract(value, '$.at') >= ?
+            ORDER BY json_extract(value, '$.at') DESC, json_extract(value, '$.order') DESC LIMIT ?
+          )`).run(prefix.length, prefix, prefix.length, prefix, since, limit)
+        }
+        return value
+      })
+    },
     delete(key: string): void { write((db) => db.prepare('DELETE FROM state WHERE key = ?').run(key)) },
     keys(prefix = ''): string[] {
       return read((db) => db.prepare('SELECT key FROM state WHERE substr(key, 1, ?) = ? ORDER BY key').all(prefix.length, prefix).map((item) => String(item.key))) ?? []

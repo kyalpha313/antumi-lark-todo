@@ -1,18 +1,22 @@
 import { PluginError, PluginHostError } from '@antumi/plugin-sdk'
 import manifest from '../manifest.json' with { type: 'json' }
 import { createHash, randomUUID } from 'node:crypto'
-import { conversations, directoryFor, inProject, savedAccount, scope } from './config.js'
+import { conversations, directoryFor, inProject, scope } from './config.js'
 import type { Context } from './config.js'
-import type { Account, AgentChoice, ClaimFeedback, ClaimPreview, Directory, Family, Membership, Row } from './row.js'
-import { attribute, dueText, guidOf, holder, limited, sessionOf, taskApi } from './todos.js'
+import type { Account, AgentChoice, Board, ClaimFeedback, ClaimPreview, Directory, Family, Membership, Row } from './row.js'
+import { attribute, dueText, guidOf, holder, limited, normalizeDescription, sessionOf, taskApi } from './todos.js'
 import type { Task } from './todos.js'
 import { rejectedWrite, type Lark } from './lark.js'
-import { coolingOff, isLimit, regulatedLark, retainLimit, type Transport } from './rate.js'
+import { coolingOff, guardedLark, isLimit, OperationGuardError, regulatedLark, retainLimit, type OperationGuard, type Transport } from './rate.js'
 import { agentCatalog, chooseAgent, createTarget } from './agents.js'
 import { associationInventory } from './associations.js'
 import { storage } from './storage.js'
-import { deadlineOf } from './budget.js'
+import { BudgetError, deadlineOf } from './budget.js'
 import { readPreferences } from './preferences.js'
+import { latestBoardRow } from './reads.js'
+import { readCatalog } from './read-catalog.js'
+import { viewEvidence } from './view-evidence.js'
+import { accessibleInView, matchesDetailVersion, mergeDetail, needsDetail, problemText, rowStage, sessionEvidence, visibleLocation } from './view-projection.js'
 
 export type Link = { id: string; stage: '进行中' | '待验收' | '已完成' | '已释放'; updated: number; summary?: string; list?: string }
 type Move = { id: string; source: Membership | null; target: Membership; before: string; during: string; after: string; people: string; oldComment?: string }
@@ -49,12 +53,20 @@ export function fitTitle(input: string, limit: 100 | 200): string {
   return title.trimEnd() || '飞书待办'
 }
 
-export function work(context: Context, account: Account, lark: Lark, transport: Transport = regulatedLark) {
+export function work(context: Context, account: Account, lark: Lark, transport: Transport = regulatedLark, check?: OperationGuard) {
   const { host } = context
   const local = storage(context)
   const { profile, lists, sessionField } = account
   const { prefs } = readPreferences(account.prefs)
-  const api = taskApi(transport(context, profile, lark), profile, context.signal)
+  const api = taskApi(guardedLark(context, profile, lark, transport, check), profile, context.signal)
+  const checkCurrent = () => check?.()
+  const verifyWrite = async <T>(verify: () => Promise<T> | T) => {
+    try { return await verify() } catch (error) {
+      // This check failed before the verification request, after the original write.
+      if (error instanceof OperationGuardError && error.notDispatched) throw new OperationGuardError(error, false)
+      throw error
+    }
+  }
   const namespace = scope(profile)
   const ignoreKey = `${namespace}ignored`
   const pendingKey = (guid: string) => `${namespace}pending:${guid}`
@@ -104,8 +116,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   const intended = (binding: BindingIntent | string | undefined) => typeof binding === 'string' ? binding : binding?.id
 
   const link = async (guid: string) => await local.get(linkKey(profile, guid)) as Link | undefined
-  const setLink = async (guid: string, id: string, stage: Link['stage'], summary?: string, list?: string) => {
-    const previous = await link(guid)
+  const setLink = (guid: string, id: string, stage: Link['stage'], summary?: string, list?: string) => {
+    const previous = local.get(linkKey(profile, guid)) as Link | undefined
     const current = { id, stage, ...(summary === undefined ? {} : { summary }),
       ...((list ?? (previous?.id === id ? previous.list : undefined)) ? { list: (list ?? previous?.list)! } : {}) }
     if (previous && same({ ...previous, updated: 0 }, { ...current, updated: 0 })) return
@@ -145,7 +157,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   }
   const fieldStamp = (task: Task) => {
     const field = attribute(task, sessionField)
-    if (!task.fieldsReported || !field || (field.text_value !== null && typeof field.text_value !== 'string')) return
+    if (!task.fieldsReported || !field || sessionEvidence(task, sessionField) === undefined) return
     const id = owner(task)
     const changed = (previous: string) => {
       const claims = titleClaims(previous)
@@ -178,13 +190,27 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     return loaded
   }
   const directory = (at: Membership) => lists.find((list) => list.id === at.list)
-  const position = (at: Membership): Membership => directory(at)?.groups.some((group) => group.id === at.group && group.default)
+  const position = (at: Membership): Membership => directory(at)?.groups.some((group) => group.id === at.group && group.default && !group.missing)
     ? { list: at.list, group: null } : at
   const positions = (task: Task) => task.where.map(position).sort(compare)
+  const evidence = viewEvidence(context, account)
   const mapAt = (at: Membership) => {
     const where = position(at)
     const fallback = where.group === null ? directory(where)?.groups.find((group) => group.default && !group.missing && group.path !== undefined) : undefined
     return directoryFor(lists, fallback ? { ...where, group: fallback.id } : where)
+  }
+  const verifiedGroups = new Map<string, ReturnType<typeof api.groups>>()
+  async function verifyDirectory(at: Membership) {
+    const saved = mapAt(at)
+    const list = directory(at)
+    if (saved || !at.group || !list || list.hidden || list.missing) return saved
+    let checked = verifiedGroups.get(at.list)
+    if (!checked) {
+      checked = api.groups(at.list)
+      verifiedGroups.set(at.list, checked)
+    }
+    if (!(await checked).some(({ id }) => id === at.group)) return null
+    return { path: list.path, ...(list.legacyFolder ? { legacyFolder: list.legacyFolder } : {}) }
   }
   const locations = (task: Task) => positions(task).filter((at) => {
     const list = directory(at)
@@ -215,12 +241,12 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if ((await ignored())[guid]) fail('这条任务已忽略，请在「已忽略」里恢复')
     return recall(await api.get(guid))
   }
-  const effective = async (task: Task, live = false): Promise<Membership[]> => {
+  const effective = async (task: Task, live = false, requireGroup = false): Promise<Membership[]> => {
     const visited = new Set([task.guid])
     while (!task.where.length && task.parent && !visited.has(task.parent)) {
       visited.add(task.parent)
       task = await (live ? api.get(task.parent) : ancestor(task.parent))
-      const known = locations(task)
+      const known = requireGroup ? locations(task).filter((at) => task.membershipsKnown && task.knownGroups.includes(at.list)) : locations(task)
       if (known.some((at) => mapAt(at)?.path || mapAt(at)?.legacyFolder)) return known
       // 有清单的上级若未映射，仍可向更高一级寻找工作目录。
       if (task.parent) {
@@ -228,7 +254,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         task = { ...task, where: [], parent: next }
       }
     }
-    return locations(task)
+    return requireGroup ? locations(task).filter((at) => task.knownGroups.includes(at.list)) : locations(task)
   }
   async function workGuide(task: Task, chosen?: string) {
     const known = positions(task)
@@ -258,15 +284,18 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       number: prefs.numbering === true && location ? taskNumber(task, directory(location)?.numberField ?? '') : null, pending: Boolean(retry), startRetry: false
     }
   }
-  const row = async (task: Task, hidden: boolean, lookup?: Map<string, Row['conversation']>, strict = false): Promise<Row> => {
+  const row = async (task: Task, hidden: boolean, lookup?: Map<string, Row['conversation']>, strict = false,
+    projection?: { observed: number; lists: Directory[]; parents?: Map<string, Task> }): Promise<Row> => {
     fieldStamp(task)
     const revision = claimRevision(task.guid)
     const olderRead = revision.at > openedAt
-    if (!olderRead) noteOwner(task)
+    if (!olderRead) noteOwner(task, task.exact)
     const version = olderRead ? revision.version - 1 : claimVersion(task.guid)
-    const [record, retry, placed] = await Promise.all([link(task.guid), pending(task.guid), (strict ? effective(task) : effective(task).catch(retainLimit([])))])
-    const preferred = placed[0] ?? null
-    const id = owner(task) ?? (!task.hasFields && record?.stage !== '已释放' ? record?.id : undefined)
+    const [record, retry] = await Promise.all([link(task.guid), pending(task.guid)])
+    const placement = projection ? visibleLocation(task, projection.lists, projection.parents) : undefined
+    const preferred = placement ? placement.at : (await (strict ? effective(task) : effective(task).catch(retainLimit([]))))[0] ?? null
+    const session = sessionEvidence(task, sessionField)
+    const id = holder(session ?? null)
     let conversation: Row['conversation'] = null
     if (id && lookup) conversation = lookup.get(id) ?? { id, title: sessionOf(task, sessionField)?.split('｜')[0] ?? id, waiting: false, gone: true }
     else if (id) {
@@ -279,16 +308,20 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const startRetry = Boolean(start && start.id === id && start.state !== 'unknown')
     const feedback = !hidden && claimFeedback(task.guid)
     const changed = id && prefs.prefix === true ? titleNotice(id) : undefined
-    return { ...base(task, preferred, hidden, record, retry), claimVersion: version, pending: Boolean(retry) || startRetry, startRetry, conversation,
+    const result = base(task, preferred, hidden, record, retry)
+    return { ...result, stage: rowStage(task, sessionField, result.stage), verified: session !== undefined && task.completionKnown,
+      claimOwner: session === undefined ? undefined : id, claimExact: session !== undefined && task.exact,
+      groupKnown: placement?.known ?? (preferred ? task.knownGroups.includes(preferred.list) || !task.where.length : task.groupKnown),
+      ...(projection ? { observed: projection.observed } : {}),
+      claimVersion: olderRead ? version : claimVersion(task.guid), pending: Boolean(retry) || startRetry, startRetry, conversation,
       ...(feedback ? { claimFeedback: feedback } : {}), ...(changed ? { titleNotice: changed } : {}) }
-
   }
 
-  async function rowsFor(tasks: Task[], flags: Record<string, IgnoreEntry>, strict = false): Promise<Row[]> {
+  async function rowsFor(tasks: Task[], flags: Record<string, IgnoreEntry>, strict = false,
+    projection?: { observed: number; lists: Directory[]; parents?: Map<string, Task> }): Promise<Row[]> {
     const wanted = new Set<string>()
     for (const task of tasks) {
-      const record = task.hasFields ? undefined : await link(task.guid)
-      const id = owner(task) ?? (record?.stage !== '已释放' ? record?.id : undefined)
+      const id = owner(task)
       if (id) wanted.add(id)
     }
     if (wanted.size <= 12) {
@@ -299,7 +332,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
           rows.set(id, { id, title: found.title, waiting: found.state === 'waiting', gone: false })
         } catch { /* 会话可能在另一台设备。 */ }
       })
-      return limited(tasks, (task) => row(task, Boolean(flags[task.guid]), rows, strict))
+      return limited(tasks, (task) => row(task, Boolean(flags[task.guid]), rows, strict, projection))
     }
     const rows = new Map<string, Row['conversation']>()
     try {
@@ -311,59 +344,356 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         if (rows.size === wanted.size) break
       }
     } catch { /* 保留任务行与飞书记录的会话标题。 */ }
-    return limited(tasks, (task) => row(task, Boolean(flags[task.guid]), rows, strict))
+    return limited(tasks, (task) => row(task, Boolean(flags[task.guid]), rows, strict, projection))
   }
 
-  async function showAvailableChildren(tasks: Task[], flags: Record<string, IgnoreEntry>): Promise<Task[]> {
+  const visibleMembership = (task: Task) => locations(task).length > 0 ? true : task.membershipsKnown ? false : undefined
+
+  async function showAvailableChildren(tasks: Task[], flags: Record<string, IgnoreEntry>,
+    inScope: (task: Task) => boolean | undefined = visibleMembership) {
     const unique = new Map(tasks.map((task) => [task.guid, task]))
+    const inherited = new Map<string, Task>()
     const visited = new Set<string>()
     let parents = tasks.filter((task) => flags[task.guid] && task.children !== 0)
-    while (parents.length) {
-      for (const task of parents) visited.add(task.guid)
-      const children = (await limited(parents, family)).flatMap((set) => set.tasks).filter((child) => !child.completedAt)
-      for (const child of children) unique.set(child.guid, child)
-      parents = children.filter((task) => !visited.has(task.guid) && flags[task.guid] && task.children !== 0)
-    }
-    return [...unique.values()]
-  }
-
-  async function board(mode: 'open' | 'done' | 'ignored') {
-    const flags = await ignored()
-    let tasks: Task[]
-    const fallback: Row[] = []
-    if (mode === 'ignored') {
-      tasks = []
-      for (const [guid, item] of Object.entries(flags)) fallback.push({ guid, title: item.title || guid, due: null, completedAt: null,
-        where: [], location: null, parent: null, children: 0, url: item.url ?? null, ignored: true, verified: false, groupKnown: false, stage: '待领取', pending: false,
-        number: null, startRetry: false, conversation: null })
-    } else {
-      const visible = lists.filter((list) => !list.hidden && !list.missing)
-      tasks = await api.tasks(visible.map((list) => list.id), mode === 'done', Date.now() - prefs.recent * 86_400_000)
-      if (mode === 'open') {
-        const retry = (await local.keys(`${namespace}pending:`)).map((key) => key.slice(`${namespace}pending:`.length))
-        const present = new Set(tasks.map((task) => task.guid))
-        const extra = await limited(retry.filter((guid) => !present.has(guid)), async (guid) => api.get(guid).catch(retainLimit(null)))
-        tasks.push(...extra.filter((task) => task !== null).filter((task) => !task.completedAt))
+    let incomplete = false
+    let warning: Board['warning']
+    let stopped = false
+    function failed(error: unknown) {
+      incomplete = true
+      if (isLimit(error) || context.signal.aborted || error instanceof BudgetError) {
+        stopped = true
+        const retryAt = isLimit(error) ? error.retryAt : undefined
+        warning = { message: problemText(error), ...(retryAt ? { retryAt } : {}) }
       }
-      if (mode === 'open') tasks = await showAvailableChildren(tasks, flags)
-      tasks = tasks.filter((task) => !flags[task.guid])
-      const present = new Set(tasks.map((task) => task.guid))
-      // 子任务由父项展开，避免在同一列表里重复。
-      if (mode === 'open') tasks = tasks.filter((task) => !task.parent || !present.has(task.parent))
     }
-    const rows = await rowsFor(tasks, flags)
-    rows.sort((a, b) => mode === 'done' ? (b.completedAt ?? 0) - (a.completedAt ?? 0) :
-      (a.due ?? '9').localeCompare(b.due ?? '9') || a.title.localeCompare(b.title, 'zh-CN'))
-    return { profile, lists, rows: rows.concat(fallback), recent: prefs.recent, zone: prefs.zone }
+    const before = () => {
+      if (deadlineOf(context) - Date.now() < 1700) throw new BudgetError(true)
+      context.signal.throwIfAborted()
+    }
+    const sourceOf = (task: Task, parent?: Task) => task.where.length ? task : task.membershipsKnown ? parent : undefined
+    const decision = (task: Task, parent?: Task) => {
+      const source = sourceOf(task, parent)
+      return source ? inScope(source) : task.membershipsKnown ? false : undefined
+    }
+    const omittedMembership = (a: Task, b: Task) => a.membershipsKnown && b.where.some(({ list }) =>
+      !a.where.some((place) => place.list === list))
+    const conflict = (a: Task, b: Task) => omittedMembership(a, b) || omittedMembership(b, a) ||
+      a.parentKnown && b.parentKnown && a.parent !== b.parent ||
+      a.where.some(({ list, group }) => a.knownGroups.includes(list) && b.knownGroups.includes(list) &&
+        b.where.some((place) => place.list === list && place.group !== group))
+
+    function combine(previous: Task, child: Task): Task {
+      const membership = !previous.membershipsKnown && child.membershipsKnown ? child : previous
+      const other = membership === child ? previous : child
+      const extra = new Map(other.where.filter(({ list }) => other.knownGroups.includes(list)).map((at) => [at.list, at.group]))
+      const places = membership.membershipsKnown ? membership.where : [
+        ...membership.where, ...other.where.filter((at) => !membership.where.some(({ list }) => list === at.list))
+      ]
+      const where = places.map((at) => !membership.knownGroups.includes(at.list) && extra.has(at.list)
+        ? { ...at, group: extra.get(at.list)! } : at)
+      const knownGroups = where.map(({ list }) => list).filter((list) => membership.knownGroups.includes(list) || extra.has(list))
+      return {
+        ...child, ...previous, where, knownGroups, membershipsKnown: membership.membershipsKnown,
+        groupKnown: where.length ? knownGroups.length === where.length : membership.membershipsKnown,
+        ...(previous.parentKnown ? {} : { parent: child.parent, parentKnown: child.parentKnown }),
+        ...((!previous.exact || !previous.completionKnown) && child.completionKnown ? { completedAt: child.completedAt, completionKnown: true } : {})
+      }
+    }
+
+    async function verify(task: Task, parent?: Task, disputed = false) {
+      if (!disputed && decision(task, parent) !== undefined) return task
+      if (stopped) return
+      try {
+        before()
+        const detail = await api.get(task.guid)
+        const verified = mergeDetail(task, detail)
+        // Only the detail can settle a contradiction or confirm an empty membership.
+        if ((!detail.membershipsKnown && !detail.where.length) || decision(verified, parent) === undefined) incomplete = true
+        else return verified
+      } catch (error) { failed(error) }
+    }
+
+    while (parents.length && !stopped) {
+      const branches = await limited(parents, async (parent) => {
+        if (visited.has(parent.guid) || stopped) return []
+        visited.add(parent.guid)
+        const head = await verify(parent, inherited.get(parent.guid))
+        if (!head || !decision(head, inherited.get(head.guid))) return []
+        unique.set(head.guid, head)
+        if (head.children === 0) return []
+        const source = sourceOf(head, inherited.get(head.guid))!
+        let confirmedSource: Promise<Task | undefined> | undefined
+        const confirmInherited = () => confirmedSource ??= (async () => {
+          if (source.groupKnown) return source
+          const checked = await verify(source, undefined, true)
+          if (!checked) return
+          unique.set(checked.guid, checked)
+          return inScope(checked) ? checked : undefined
+        })()
+        try {
+          const children = await api.inventoryChildren(head.guid, before)
+          const distinct = new Map(children.map((task) => [task.guid, task]))
+          if (head.children !== null && distinct.size < head.children) incomplete = true
+          const confirmed = await limited([...distinct.values()], async (child) => {
+            const previous = unique.get(child.guid)
+            const disputed = previous ? conflict(previous, child) : false
+            const task = previous ? combine(previous, child) : child
+            const verified = await verify(task, source, disputed)
+            if (!verified || !verified.completionKnown || verified.completedAt) {
+              if (verified && !verified.completionKnown) incomplete = true
+              unique.delete(child.guid)
+              inherited.delete(child.guid)
+              return null
+            }
+            if (verified.parent !== head.guid) {
+              // Keep independently listed tasks in their confirmed location after a move.
+              if (previous && inScope(verified)) unique.set(child.guid, verified)
+              else unique.delete(child.guid)
+              inherited.delete(child.guid)
+              return null
+            }
+            const carried = !verified.where.length && verified.membershipsKnown ? await confirmInherited() : undefined
+            if (!decision(verified, carried)) {
+              unique.delete(child.guid)
+              inherited.delete(child.guid)
+              return null
+            }
+            unique.set(child.guid, verified)
+            if (carried) inherited.set(child.guid, carried)
+            else inherited.delete(child.guid)
+            return flags[child.guid] && verified.children !== 0 && !visited.has(child.guid) ? verified : null
+          })
+          return confirmed.filter((task) => task !== null)
+        } catch (error) { failed(error); return [] }
+      })
+      parents = branches.flat()
+    }
+    if (parents.length) incomplete = true
+    return { tasks: [...unique.values()], inherited, incomplete, warning }
   }
 
-  async function childRows(guid: string): Promise<Family> {
-    // 用户仍可从未忽略的独立子项入口读取；父项忽略后不隐藏其子项。
+  const recentCutoff = () => Date.now() - prefs.recent * 86_400_000
+  const currentMode = (task: Task, mode: 'open' | 'done', cutoff: number) =>
+    mode === 'done' ? (task.completedAt ?? 0) >= cutoff : !task.completedAt
+
+  async function detail(guid: string): Promise<Row> {
+    if ((await ignored())[guid]) fail('这条任务已忽略，请在「已忽略」里恢复')
+    const observed = evidence.begin()
+    const task = await api.get(guid)
+    const listed = latestBoardRow(context, account, guid)
+    if (listed && (listed.observed ?? 0) > observed) return listed
+    evidence.remember(task, observed)
+    const latest = evidence.get(guid)
+    const selected = latest && latest.order > observed ? latest : { task, order: observed }
+    const result = await row(selected.task, false)
+    return { ...result, observed: selected.order }
+  }
+
+  async function readThrough(rows: Row[], mode: 'open' | 'done' | 'ignored', catalog: Directory[], children = false) {
+    if (mode === 'ignored') return rows
+    const cutoff = recentCutoff()
+    const flags = await ignored()
+    const recent = new Map<string, Row>()
+    for (const item of rows) {
+      if (flags[item.guid]) continue
+      const latest = evidence.get(item.guid)
+      if (!latest || latest.order <= (item.observed ?? 0)) { recent.set(item.guid, item); continue }
+      const task = latest.task
+      if (children && task.parentKnown && task.parent !== item.parent) continue
+      if ((children || currentMode(task, mode, cutoff)) && accessibleInView(task, catalog)) {
+        const result = await row(task, false, undefined, false, { observed: latest.order, lists: catalog })
+        recent.set(item.guid, { ...result, ...(!task.membershipsKnown && !task.where.length ? {
+          where: item.where, location: item.location, groupKnown: item.groupKnown
+        } : {}) })
+      }
+    }
+    return [...recent.values()]
+  }
+
+  const sampleApplies = (task: Task, sample: NonNullable<ReturnType<typeof evidence.get>>, observed: number, reuseVersion: boolean) =>
+    sample.order >= observed || reuseVersion && matchesDetailVersion(task, sample.task, sessionField)
+
+  const safeSummary = (task: Task, observed: number, reuseVersion: boolean): Task => {
+    const sample = evidence.get(task.guid)
+    if (task.exact) return sample && sample.order > observed ? mergeDetail(task, sample.task) : task
+    if (sample && sampleApplies(task, sample, observed, reuseVersion)) return mergeDetail(task, sample.task)
+    const previous = sample?.task
+    const priorOwner = previous && sessionEvidence(previous, sessionField)
+    const given = sessionEvidence(task, sessionField)
+    const localOwner = local.get(linkKey(profile, task.guid)) as Link | undefined
+    const disputed = given !== undefined && (priorOwner !== undefined && priorOwner !== given ||
+      given === null && localOwner && localOwner.stage !== '已释放')
+    return disputed ? { ...task, fields: task.fields.filter((field) => field?.guid !== sessionField) } : task
+  }
+
+  async function enrich(tasks: Task[], observed: number, inspect: (task: Task) => boolean,
+    { reuseVersion = true, batch }: { reuseVersion?: boolean; batch?: (tasks: Task[]) => Promise<void> } = {}) {
+    const resolved = new Map(tasks.map((task) => [task.guid, task]))
+    const history = new Map(tasks.map((task) => [task.guid, evidence.get(task.guid)]))
+    const pending = tasks.filter((task) => {
+      const sample = history.get(task.guid)
+      return !(sample && sampleApplies(task, sample, observed, reuseVersion)) && inspect(task)
+    }).sort((a, b) => (history.get(a.guid)?.order ?? 0) - (history.get(b.guid)?.order ?? 0))
+    let warning: Board['warning']
+    for (let start = 0; start < pending.length; start += 6) {
+      if (deadlineOf(context) - Date.now() < 1700) {
+        warning = { message: new BudgetError().message }
+        break
+      }
+      const limit = await limited(pending.slice(start, start + 6), async (task) => {
+        const latest = evidence.get(task.guid)
+        if (latest && sampleApplies(task, latest, observed, reuseVersion)) return false
+        try {
+          const found = await api.get(task.guid)
+          evidence.remember(found, observed)
+          resolved.set(task.guid, mergeDetail(task, found))
+          return false
+        } catch (error) {
+          const stopped = isLimit(error) || context.signal.aborted || error instanceof BudgetError
+          if (stopped) warning = { message: problemText(error), ...(isLimit(error) && error.retryAt ? { retryAt: error.retryAt } : {}) }
+          return stopped
+        }
+      })
+      if (limit.some(Boolean)) break
+      await batch?.([...resolved.values()])
+    }
+    return { tasks: [...resolved.values()].map((task) => safeSummary(task, observed, reuseVersion)), warning }
+  }
+
+  const hasConflict = (task: Task) => {
+    const previous = evidence.get(task.guid)?.task
+    const given = sessionEvidence(task, sessionField)
+    const record = local.get(linkKey(profile, task.guid)) as Link | undefined
+    return (previous && (sessionEvidence(previous, sessionField) !== given ||
+      previous.completedAt !== task.completedAt || previous.parent !== task.parent ||
+      previous.url !== task.url || !same(positions(previous), positions(task)))) ||
+      (given === null && record && record.stage !== '已释放')
+  }
+
+  async function board(mode: 'open' | 'done' | 'ignored', publish: (board: Board) => Promise<void>, refresh: boolean) {
+    const flags = await ignored()
+    const visible = lists.filter((list) => !list.hidden && !list.missing)
+    const observed = evidence.begin()
+    const cutoff = recentCutoff()
+    const makeBoard = (rows: Row[], catalog = lists) => ({
+      profile, lists: catalog, rows, recent: prefs.recent, zone: prefs.zone
+    })
+    if (mode === 'ignored') {
+      const rows: Row[] = Object.entries(flags).map(([guid, item]) => ({
+        guid, title: item.title || guid, due: null, completedAt: null, where: [], location: null, parent: null, children: 0,
+        url: item.url ?? null, ignored: true, verified: false, groupKnown: false, stage: '待核实', pending: false, number: null, conversation: null
+      }))
+      return { board: makeBoard(rows) }
+    }
+
+    const ordered = (rows: Row[]) => rows.sort((a, b) => mode === 'done' ? (b.completedAt ?? 0) - (a.completedAt ?? 0) :
+      (a.due ?? '9').localeCompare(b.due ?? '9') || a.title.localeCompare(b.title, 'zh-CN'))
+    const render = async (items: Task[], catalog = lists) => {
+      const checked = items.map((task) => safeSummary(task, observed, !refresh))
+      const tasks = checked.filter((task) => currentMode(task, mode, cutoff) && !flags[task.guid] && accessibleInView(task, catalog))
+      const byGuid = new Map(checked.map((task) => [task.guid, task]))
+      const visibleIds = new Set(tasks.map(({ guid }) => guid))
+      const top = mode === 'open' ? tasks.filter((task) => !task.parent || !visibleIds.has(task.parent)) : tasks
+      return makeBoard(ordered(await rowsFor(top, flags, false, { observed, lists: catalog, parents: byGuid })), catalog)
+    }
+    let lastProgress = 0
+    let publishing = Promise.resolve()
+    const report = (snapshot: () => Task[]) => {
+      const now = Date.now()
+      if (now - lastProgress < 400) return publishing
+      const tasks = snapshot()
+      if (!tasks.length) return publishing
+      lastProgress = now
+      publishing = publishing.then(async () => publish(await render(tasks)))
+      return publishing
+    }
+    const listed = await api.listTasks(visible.map(({ id }) => id), mode === 'done', report)
+    const inWindow = listed.filter((task) => !flags[task.guid] &&
+      (currentMode(task, mode, cutoff) || mode === 'done' && !task.completionKnown))
+    const resolved = await enrich(inWindow, observed, (task) => needsDetail(task, sessionField) || Boolean(hasConflict(task)), { reuseVersion: !refresh, batch: (tasks) => report(() => tasks) })
+    // Group catalog work follows the first visible page and preserves user mappings.
+    const catalog = resolved.warning ? { lists, problem: undefined } : await readCatalog(context, account, api, resolved.tasks, refresh)
+    let tasks = resolved.tasks
+    let partial = mode === 'done' && tasks.some((task) => !task.completionKnown)
+    let warning = resolved.warning ?? catalog.problem
+    const scopeFailure = (error: unknown) => {
+      partial = true
+      const retryAt = isLimit(error) ? error.retryAt : undefined
+      if (!warning || retryAt) warning = { message: problemText(error), ...(retryAt ? { retryAt } : {}) }
+    }
+    if (mode === 'open') {
+      const present = new Set(listed.map(({ guid }) => guid))
+      const retries = local.keys(namespace + 'pending:').map((key) => key.slice((namespace + 'pending:').length))
+        .filter((guid) => !present.has(guid) && !flags[guid])
+      const ignoredParents = listed.filter(({ guid }) => flags[guid])
+      if (resolved.warning) {
+        partial = retries.length > 0 || ignoredParents.some((task) => task.children !== 0)
+      } else {
+        // Accumulate successful pending lookups even if a later lookup hits the shared cooldown.
+        try {
+          await limited(retries, async (guid) => {
+            try {
+              const task = await api.get(guid)
+              if (!task.completionKnown || !task.membershipsKnown) partial = true
+              if (!task.completedAt) tasks.push(task)
+            } catch (error) {
+              scopeFailure(error)
+              retainLimit(null)(error)
+            }
+          })
+        } catch (error) { scopeFailure(error) }
+        if (ignoredParents.some((task) => task.children !== 0)) {
+          if (warning?.retryAt || context.signal.aborted || deadlineOf(context) - Date.now() < 1700) partial = true
+          else try {
+            const promoted = await showAvailableChildren(tasks.concat(ignoredParents), flags)
+            tasks = promoted.tasks
+            partial ||= promoted.incomplete
+            warning = promoted.warning ?? warning
+          } catch (error) { scopeFailure(error) }
+        }
+      }
+    }
+    const board = await render(tasks, catalog.lists)
+    const families: Record<string, Family> = {}
+    if (mode === 'open' && !warning) {
+      const byGuid = new Map(tasks.map((task) => [task.guid, task]))
+      const children = new Map<string, Task[]>()
+      for (const task of tasks) if (task.parent) {
+        if (!children.has(task.parent)) children.set(task.parent, [])
+        children.get(task.parent)!.push(task)
+      }
+      for (const [parent, members] of children) {
+        const head = byGuid.get(parent)
+        if (!head || head.children !== members.length || members.some((task) => needsDetail(task, sessionField) || !task.parentKnown)) continue
+        const visible = members.filter((task) => accessibleInView(task, catalog.lists))
+        const rows = await rowsFor(visible.filter(({ guid }) => !flags[guid]), flags, false, { observed, lists: catalog.lists, parents: byGuid })
+        families[parent] = { rows, complete: true, total: visible.length, done: visible.filter((task) => task.completedAt).length }
+      }
+    }
+    return { board: { ...board, ...(warning ? { warning } : {}), ...(partial ? { partial: true } : {}),
+      ...(mode === 'open' && !partial && !warning ? { familyRevision: observed } : {}) }, families }
+  }
+
+  async function childRows(guid: string, refresh = false): Promise<{ family: Family; observed: number }> {
+    // The paginated child endpoint supplies the current membership even when older parent counts differ.
+    const observed = evidence.begin()
     const [parent, flags] = await Promise.all([ancestor(guid), ignored()])
     fieldStamp(parent)
-    const found = await family(parent)
-    return { rows: await rowsFor(found.tasks.filter((task) => !flags[task.guid]), flags, true),
-      total: found.total, done: found.tasks.filter((task) => task.completedAt).length, complete: found.complete }
+    const listed = await api.inventoryChildren(guid, () => context.signal.throwIfAborted())
+    const unique = [...new Map(listed.map((task) => [task.guid, task])).values()]
+    const resolved = await enrich(unique.filter(({ guid }) => !flags[guid]), observed, (task) => needsDetail(task, sessionField) || Boolean(hasConflict(task)), { reuseVersion: !refresh })
+    if (resolved.warning) fail(resolved.warning.message)
+    const related = resolved.tasks.filter((task) => task.parent === guid)
+    const current = new Map(resolved.tasks.map((task) => [task.guid, task]))
+    const membership = unique.map((task) => current.get(task.guid) ?? task).filter((task) => task.parent === guid)
+    const catalog = await readCatalog(context, account, api, related, false)
+    const parents = new Map(related.map((task) => [task.guid, task]))
+    parents.set(guid, parent)
+    const rows = await rowsFor(related.filter((task) => accessibleInView(task, catalog.lists)), flags, false,
+      { observed, lists: catalog.lists, parents })
+    const visible = membership.filter((task) => accessibleInView(task, catalog.lists))
+    return { observed, family: { rows, total: visible.length, done: visible.filter((task) => task.completedAt).length,
+      complete: membership.every((task) => task.completionKnown) } }
   }
 
   async function ignore(guid: string, selected: string[]) {
@@ -378,6 +708,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       const legacyLink = !sessionField && task.fields.some(({ text_value }) => typeof text_value === 'string' && text_value.includes('｜'))
       if (owner(task) || legacyLink || (recorded && ['进行中', '待验收'].includes(recorded.stage)) || await pending(task.guid) || local.get(bindKey(task.guid))) fail(`「${task.title}」已有会话或未完成的领取，请先处理关联`)
     }
+    await checkCurrent()
     const undo = randomUUID()
     for (const task of targets) flags[task.guid] = { undo, title: task.title, url: task.url }
     await local.set(ignoreKey, flags)
@@ -385,6 +716,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   }
   async function restore(guids: string[], undo?: string) {
     const flags = await ignored()
+    await checkCurrent()
     for (const guid of guids) if (undo === undefined || flags[guid]?.undo === undo) delete flags[guid]
     await local.set(ignoreKey, flags)
   }
@@ -397,31 +729,59 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const flags = await ignored()
     const matching = (at: Membership) => selected.some((list) => list.id === at.list) &&
       (projects === null || prefs.extra.includes(at.list) || projects.some((project) => inProject(project, mapAt(at))))
-    const raw = await api.tasks(selected.map((list) => list.id), false)
-    const needsGroup = raw.filter((task) => projects !== null && !task.groupKnown && task.where.some(({ list }) =>
-      !prefs.extra.includes(list) && lists.find(({ id }) => id === list)?.groups.some((group) => group.path !== undefined)))
-    const supplemented = new Map(await limited(needsGroup.slice(0, 6), async (task) => [task.guid, await api.get(task.guid)] as const))
-    const unresolved = new Set(needsGroup.slice(6).map(({ guid }) => guid))
-    const scoped = raw.filter(({ guid }) => !unresolved.has(guid)).map((task) => supplemented.get(task.guid) ?? task)
-    for (const task of scoped) fieldStamp(task)
-    const listed = scoped.filter((task) => locations(task).some(matching))
-    const found = await showAvailableChildren(listed, flags)
+    const observed = evidence.begin()
+    const raw = await api.listTasks(selected.map((list) => list.id), false)
+    const unknownGroup = (task: Task, list: string) => projects !== null && !task.knownGroups.includes(list) &&
+      !prefs.extra.includes(list) && selected.find(({ id }) => id === list)?.groups.some((group) => group.path !== undefined)
+    const needsScope = (task: Task) => task.where.some(({ list }) => unknownGroup(task, list))
+    const projectScope = (task: Task) => {
+      if (locations(task).some((at) => !unknownGroup(task, at.list) && matching(at))) return true
+      return task.membershipsKnown && !needsScope(task) ? false : undefined
+    }
+    const resolved = await enrich(raw.filter(({ guid }) => !flags[guid]), observed, (task) =>
+      needsDetail(task, sessionField) || needsScope(task) || Boolean(hasConflict(task)))
+    for (const task of resolved.tasks) fieldStamp(task)
+    const roots = raw.filter(({ guid }) => flags[guid])
+    const promoted = resolved.warning?.retryAt && roots.some((task) => task.children !== 0)
+      ? { tasks: resolved.tasks.concat(roots), inherited: new Map<string, Task>(), incomplete: true, warning: undefined }
+      : await showAvailableChildren(resolved.tasks.concat(roots), flags, projectScope)
+    const unresolved = promoted.tasks.filter((task) => !flags[task.guid] && needsScope(task) && projectScope(task) === undefined).map(({ guid }) => guid)
+    const sourceOf = (task: Task) => promoted.inherited.get(task.guid) ?? task
+    const found = promoted.tasks.filter((task) => !task.completedAt && projectScope(sourceOf(task)))
     const tasks = await limited(found.filter((task) => !flags[task.guid]), async (task) => ({
-      ...briefly(task), where: locations(task), parent: task.parent, children: task.children,
-      due: dueText(task.due, prefs.zone), session: sessionOf(task, sessionField), stage: task.hasFields ? base(task, null, false, await link(task.guid)).stage : '待核实'
+      ...briefly(task), where: locations(sourceOf(task)), groupKnown: sourceOf(task).groupKnown, parent: task.parent, children: task.children,
+      due: dueText(task.due, prefs.zone), session: sessionEvidence(task, sessionField) ?? null,
+      sessionKnown: sessionEvidence(task, sessionField) !== undefined,
+      stage: rowStage(task, sessionField, base(task, null, false, await link(task.guid)).stage)
     }))
-    return { tasks, ignored: found.length - tasks.length, ...(unresolved.size ? { unresolved: [...unresolved], next: '按 GUID 使用 read_todo 核实分组' } : {}),
+    const uncertain = tasks.some(({ stage, groupKnown, url }) => stage === '待核实' || !groupKnown || !url)
+    const warning = promoted.warning ?? resolved.warning
+    return { tasks, ignored: found.length - tasks.length, ...(unresolved.length ? { unresolved } : {}),
+      ...(promoted.incomplete ? { partial: true } : {}), ...(warning ? { warning } : {}),
+      ...(unresolved.length || uncertain ? { next: '按 GUID 使用 read_todo 核实任务状态、会话或分组' } : {}),
       ...(projects !== null && selected.length === 0 ? { note: '这个项目没有对应的清单。可在设置中绑定项目目录' } : {}) }
   }
 
   async function read(guid: string) {
-    const task = await get(guid)
+    if ((await ignored())[guid]) fail('这条任务已忽略，请在「已忽略」里恢复')
+    let observed = evidence.begin()
+    let task = await api.get(guid)
+    const superseded = () => Math.max(latestBoardRow(context, account, guid)?.observed ?? 0, evidence.get(guid)?.order ?? 0) > observed
+    if (superseded()) {
+      observed = evidence.begin()
+      task = await api.get(guid)
+    }
+    if (!superseded()) {
+      evidence.remember(task, observed)
+      fieldStamp(task)
+    }
     const [found, comments, flags, record, mapped] = await Promise.all([family(task).catch(retainLimit({ tasks: [] as Task[], complete: false, total: task.children ?? 0 })), api.comments(guid).catch(retainLimit(null)), ignored(), link(guid), effective(task).catch(retainLimit([]))])
     const visible = found.tasks.filter((item) => !flags[item.guid])
     return {
-      ...briefly(task), where: positions(task), parent: task.parent && !flags[task.parent] ? task.parent : null,
+      ...briefly(task), where: positions(task), groupKnown: task.groupKnown, parent: task.parent && !flags[task.parent] ? task.parent : null,
       assignees: task.assignees, description: task.description, completedAt: task.completedAt,
-      due: dueText(task.due, prefs.zone), session: sessionOf(task, sessionField), stage: base(task, null, false, record).stage,
+      due: dueText(task.due, prefs.zone), session: sessionEvidence(task, sessionField) ?? null,
+      sessionKnown: sessionEvidence(task, sessionField) !== undefined, stage: rowStage(task, sessionField, base(task, null, false, record).stage),
       ...(record?.id === owner(task) && record?.summary ? { review: record.summary } : {}),
       guide: await workGuide(task, record?.list),
       numbers: prefs.numbering === true ? positions(task).flatMap((at) => {
@@ -429,14 +789,15 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         const number = list ? taskNumber(task, list.numberField) : null
         return list && number ? [{ list: list.id, name: list.name, number }] : []
       }) : [], comments: comments?.map(({ content }) => content) ?? [], commentsComplete: comments !== null, project: mapped.map((at) => ({ ...at, path: mapAt(at)?.path ?? null })),
-      family: { tasks: await limited(visible, async (item) => ({ ...briefly(item), stage: base(item, null, false, await link(item.guid)).stage,
+      family: { tasks: await limited(visible, async (item) => ({ ...briefly(item), stage: rowStage(item, sessionField, base(item, null, false, await link(item.guid)).stage),
         conversation: owner(item) })), ignored: found.tasks.length - visible.length, complete: found.complete, total: found.total }
     }
   }
 
   async function writeComment(guid: string, text: string) {
     const key = `${namespace}comment:${guid}:${fingerprint(text)}`
-    const known = await local.get(key)
+    const known = local.get(key)
+    await checkCurrent()
     if (known === 'sent') return
     if (known === 'pending' || known === 'rejected') {
       if ((await api.comments(guid)).some(({ content }) => content === text)) {
@@ -466,8 +827,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       const maximum = maxKnown ?? await scanMaximum(list)
       number = Math.max(maximum, Number(await local.get(counter)) || 0) + 1
       if (!Number.isSafeInteger(number)) fail('编号超过安全范围')
-      await local.set(counter, number)
-      await local.set(reservation, number)
+      await checkCurrent()
+      local.setMany([[counter, number], [reservation, number]])
     }
     const now = await get(task.guid)
     if (snapshot(now) !== snapshot(task)) fail('任务归属、负责人或领取情况已变化，未编号')
@@ -476,7 +837,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (current && !move) return false
     if (current !== before) fail('编号已由其他操作更新，请核对后重试')
     await api.patch(task.guid, { custom_fields: [{ guid: field, number_value: String(number) }] })
-    if (taskNumber(await api.get(task.guid), field) !== number) fail('未能核实飞书编号')
+    if (taskNumber(await verifyWrite(() => api.get(task.guid)), field) !== number) fail('未能核实飞书编号')
     return true
   }
 
@@ -496,7 +857,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       bindings[list.id] = list.numberField
     }
     if (!Object.keys(bindings).length) fail('请先为清单设置数字字段 GUID')
-    await local.set(numberConsent, bindings)
+    await checkCurrent()
+    local.set(numberConsent, bindings)
   }
 
   async function backfill() {
@@ -515,7 +877,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       if (!list) continue
       try { if (await numbered(task, list, maximums.get(list.id))) written++ } catch (error) {
         errors.push({ task: task.guid, reason: problem(error) })
-        if (isLimit(error)) break
+        if (isLimit(error) || error instanceof OperationGuardError || context.signal.aborted) break
       }
     }
     return { written, errors, authorized: true }
@@ -545,25 +907,26 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const step = async (part: string, write: () => Promise<unknown>) => {
       const key = namespace + 'move-step:' + move.id + ':' + part
       if (local.get(key) === 'unknown') fail('上次移动结果待核实，请在飞书核对当前归属')
+      await checkCurrent()
       local.set(key, 'unknown')
       try { await write() } catch (error) {
         if (rejectedWrite(error)) local.delete(key)
         throw error
       }
+      const verified = await verifyWrite(() => api.get(task.guid))
       local.delete(key)
+      return verified
     }
     let where = assertPosition(task)
     if (where === move.after) return task
     if (where !== move.during) {
-      await step('add', () => api.add(task.guid, move.target))
-      task = await api.get(task.guid)
+      task = await step('add', () => api.add(task.guid, move.target))
       where = assertPosition(task)
       if (where !== move.during && where !== move.after) fail('还未核实目标清单和分组，原清单已保留')
     }
     const source = move.source
     if (where !== move.after && source && source.list !== move.target.list) {
-      await step('remove', () => api.remove(task.guid, source.list))
-      task = await api.get(task.guid)
+      task = await step('remove', () => api.remove(task.guid, source.list))
       where = assertPosition(task)
     }
     if (where !== move.after) fail('飞书归属尚待核实，可重新读取并重试')
@@ -596,12 +959,13 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (conversation.archived || conversation.agent !== (retry.selectedAgent?.kind ?? retry.agent) || !conversation.projects.includes(retry.path)) return undefined
     if (!task.where.length && task.parent) {
       const inherited = await effective(task, true)
-      if (inherited.length !== 1 || mapAt(inherited[0]!)?.path !== retry.path) return undefined
+      if (inherited.length !== 1 || (await verifyDirectory(inherited[0]!))?.path !== retry.path) return undefined
     }
     const now = Date.now()
     const record: BindingIntent = typeof binding === 'string'
       ? { id: retry.id, at: now, field: sessionField, attempt: retry.attempt, snapshot: snapshot(task) } : binding
     if (twoReads) {
+      await checkCurrent()
       const empty = (record.empty ?? []).filter((at) => now - at < 300_000)
       if (!empty.length || now > empty.at(-1)!) empty.push(now)
       local.set(bindingWriteKey(guid), { ...record, empty: empty.slice(-2) })
@@ -626,11 +990,14 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const held = owner(task)
     const conflict = retry && held && held !== retry.id ? `已被别的会话领取：${sessionOf(task, sessionField)}` : null
     if (!conflict) assertAvailable(task, retry?.id)
-    const known = await effective(task)
+    const known = await effective(task, false, true)
+    if (!task.membershipsKnown || !task.groupKnown) fail('任务的清单或分组待核实，请刷新后重新预览')
     const original = positions(task)
     const source = retry?.move ? retry.move.source : requested ? requested.source : original.length === 1 ? original[0]! : null
     const target = retry?.move?.target ?? (requested ? requested.target : source)
-    const mapped = target ? mapAt(target) : original.length ? null : known.length === 1 ? mapAt(known[0]!) : null
+    if (!held && !isExplicitlyEmpty(task)) fail('任务的完成状态或 Antumi 会话字段待核实，请重新读取后再领取')
+    const destination = target ?? (!original.length && known.length === 1 ? known[0] : undefined)
+    const mapped = destination ? await verifyDirectory(destination) : null
     const path = retry?.path ?? mapped?.path ?? null
     const prior = retry ? retry.note === true && prefs.numbering === true && prefs.oldNumberComment === true && typeof retry.move?.oldComment === 'string' ? retry.move.oldComment : undefined
       : requested?.target && !same(source, target) && target && path ? moving(task, source, target).oldComment : undefined
@@ -670,6 +1037,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     assertAvailable(now, id)
     if (snapshot(task) !== snapshot(now)) fail('任务刚刚发生变化，请重新读取后重试')
     if (verifyScope) await verifyScope(now)
+    if (!isExplicitlyEmpty(now)) fail('飞书没有向此任务提供可核实的「Antumi 会话」字段或完成状态')
     const write = bindingWriteKey(task.guid)
     if (owner(now) === id) { if (local.get(write)) local.delete(write); return now }
     if (local.get(write) && (!authorizeRetry || !attempt || !(await checkOriginal(task.guid, now, attempt, false))))
@@ -680,6 +1048,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       assertAvailable(latest, id)
       if (snapshot(latest) !== snapshot(now) || !isExplicitlyEmpty(latest)) fail('任务刚刚发生变化，请核实后再继续')
     }
+    await checkCurrent()
     const value = `${title}｜${id}`
     const intent: BindingIntent = { id, field: sessionField, at: Date.now(), snapshot: snapshot(now),
       ...(attempt?.attempt ? { attempt: attempt.attempt } : {}) }
@@ -688,15 +1057,15 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       if (rejectedWrite(error)) local.delete(write)
       throw error
     }
-    const verified = recall(await api.get(task.guid))
+    const verified = recall(await verifyWrite(() => api.get(task.guid)))
     if (owner(verified) !== id) fail('飞书没有确认会话关联')
     local.delete(write)
     return verified
   }
 
-  async function pin(id: string, managed: boolean) {
+  function pin(id: string, managed: boolean) {
     const key = conversationKey(id)
-    const current = await local.get(key) as ConversationState | undefined
+    const current = local.get(key) as ConversationState | undefined
     if (current && current.profile !== profile) fail('此会话关联了另一个飞书账号')
     if (!current) local.set(key, { profile, managed, ...(managed ? { origin: 'page' } : {}) })
   }
@@ -712,13 +1081,14 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     let task = await get(guid)
     let retry = await pending(guid)
     const before = claimFeedback(guid)
+    await checkCurrent()
     if (!retry && before?.kind === 'linked' && owner(task) === before.conversation)
       return { conversation: before.conversation!, title: before.title ?? task.title, problem: null, feedback: before }
     if (local.get(namespace + 'move:' + guid)) fail('此任务有未完成的工具归属变更，请在原会话核对并完成移动')
     if (local.get(bindKey(guid))) fail('此任务有未核实的会话领取，请回到原会话重试')
     const plan = await previewAt(task, retry, input, false)
     if (plan.conflict) fail(plan.conflict)
-    if (plan.agentError) fail(plan.agentError + '。请到「设置 → 领取与会话 → 新会话使用」核对')
+    if (plan.agentError) fail(plan.agentError + '。请到「设置 → 连接 → 新会话使用」核对')
     if (plan.token !== input.token) fail('任务或设置已变化，请重新预览领取范围')
     if (!plan.path) return fail('请先选择已映射项目目录的清单和分组')
     if (plan.firstWrite && !input.confirm) fail('请确认将「Antumi 会话」写入飞书')
@@ -730,6 +1100,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         fail('目标清单尚未提供「Antumi 会话」文本字段')
       const list = plan.target?.list ?? (!task.where.length ? (await effective(task))[0]?.list : undefined)
       const title = fitTitle(prefs.prefix === true ? stageTitle(task, '进行中', list) : task.title, 100)
+      await checkCurrent()
       bumpClaim(guid)
       retry = { attempt: randomUUID(), path: plan.path, title, agent: plan.agent, ...(list ? { list } : {}),
         expected: whereHash(positions(task)), people: peopleHash(task), field: sessionField,
@@ -754,6 +1125,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       const { conversation } = await host.call('conversations.get', { id: input.existing })
       if (!candidate(conversation, stored) || conversation.profileName !== (stored.selectedAgent?.profileName ?? null) || !(await recoveryAgentMatches(stored)))
         fail('所选会话与待核实的领取记录不符，或无法区分原智能体配置')
+      await checkCurrent()
       stored.id = conversation.id
       stored.createdHere = conversation.plugin === manifest.id
       stored.creating = false
@@ -765,10 +1137,11 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       stored.agent = selection.key
       stored.selectedAgent = selection
       stored.title = fitTitle(prefs.prefix === true ? stageTitle(task, '进行中', stored.list) : task.title, 100)
-      await updatePending(guid, { ...stored, creating: true, attemptedAt: Date.now() })
+      await checkCurrent()
+      updatePending(guid, { ...stored, creating: true, attemptedAt: Date.now() })
       const rejectCreation = (details: string): never => {
         updatePending(guid, { ...stored, creating: false })
-        const message = `没能新建会话（${selection.label}）：${details}。可在「设置 → 领取与会话 → 新会话使用」切换，保存后重新确认。`
+        const message = `没能新建会话（${selection.label}）：${details}。可在「设置 → 连接 → 新会话使用」切换，保存后重新确认。`
         saveFeedback(guid, { kind: 'failed', stage: '创建会话', message, resume: true, chooseAgent: true })
         return fail(message)
       }
@@ -779,6 +1152,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         throw error
       })
       if (!made.ok) return rejectCreation(made.message)
+      await verifyWrite(checkCurrent)
       stored.id = made.conversation.id
       saveTitleHistory(stored.id, { observed: stored.title, prefix: titlePrefix(stored.title) })
       stored.createdHere = true
@@ -787,19 +1161,21 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const id = stored.id!
     const authorizeRetry = owner(task) !== id && Boolean(bindingIntent(guid)) && input.retryBinding === true
     if (authorizeRetry && !(await checkOriginal(guid, task, stored, false))) fail('原会话或任务归属已变化，请重新核实领取')
+    await checkCurrent()
     progress(guid, '写入会话关联')
-    await pin(id, stored.createdHere === true)
+    pin(id, stored.createdHere === true)
     await bind(task, id, stored.title, false, false, task.parent && !task.where.length ? async (current) => {
       const live = await effective(current, true)
-      if (live.length !== 1 || mapAt(live[0]!)?.path !== stored.path) fail('父任务的工作目录已经变化，请核对原领取记录')
+      if (live.length !== 1 || (await verifyDirectory(live[0]!))?.path !== stored.path) fail('父任务的工作目录已经变化，请核对原领取记录')
     } : undefined, stored, authorizeRetry)
     themeFor(id, task.title)
-    await setLink(guid, id, '进行中', undefined, stored.list)
+    setLink(guid, id, '进行中', undefined, stored.list)
     bumpClaim(guid)
     saveFeedback(guid, { kind: 'linked', stage: '已关联', conversation: id, title: stored.title, message: '已关联原会话' })
     const autoStart = stored.start === true && prefs.start === true
     if (autoStart && !local.get(startKey(guid))) {
       const guide = await workGuide(task, stored.list)
+      await checkCurrent()
       const subject = (task.url ?? guid).slice(0, 1000)
       const text = '本会话已领取飞书待办 ' + subject + '（' + guid + '）。' + (guide ? '\n\n工作指引\n' + guide : '')
       local.set(startKey(guid), { id, text, state: 'ready' })
@@ -813,7 +1189,10 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       if (startup) errors.push(startup)
     }
     if (stored.notify === true && prefs.notify === true) {
-      try { await point(context, id, stored.title) } catch (error) { errors.push(`发送领取通知失败：${problem(error)}`) }
+      try {
+        await checkCurrent()
+        await point(context, id, stored.title)
+      } catch (error) { errors.push(`发送领取通知失败：${problem(error)}`) }
     }
     const start = startRecord(guid)
     const feedback: ClaimFeedback = { kind: 'linked', stage: start ? '开工消息' : '已关联', conversation: id, title: stored.title,
@@ -829,7 +1208,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         const message = problem(error)
         const conflict = message.includes('已被别的会话领取')
         const stage = previous?.stage ?? '领取'
-        const uncertain = record?.creating || (stage === '写入会话关联' && !rejectedWrite(error)) ||
+        const uncertain = record?.creating || (stage === '写入会话关联' && (Boolean(bindingIntent(guid)) || !rejectedWrite(error))) ||
           (stage === '核对并移动清单归属' && !rejectedWrite(error)) || /超时|丢失|待核实|abort/i.test(message)
         const holder = conflict && fresh.get(guid) ? owner(fresh.get(guid)!) : undefined
         const feedback: ClaimFeedback = { ...(holder ? { conversation: holder, ...(record?.attempt ? { cleanup: true, attempt: record.attempt } : {}) } : {}), kind: conflict ? 'conflict' : uncertain ? 'unknown' : 'failed', stage, message,
@@ -907,9 +1286,9 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     let feedback = row.ignored ? undefined : claimFeedback(guid)
     const proof = verifiedOwner(guid)
     const visibleOwner = !stale && row.claimVersion === current ? row.claimOwner : undefined
-    const freshOwner = proof ? proof.id : visibleOwner
+    const freshOwner = visibleOwner !== undefined ? visibleOwner : proof?.id
     const oldRow = (row.claimVersion ?? 0) < current
-    const released = proof?.id === null || record?.stage === '已释放' && (freshOwner === null || freshOwner === undefined &&
+    const released = freshOwner === null && proof?.id === null || record?.stage === '已释放' && (freshOwner === null || freshOwner === undefined &&
       (oldRow || !row.conversation || row.conversation.id === record.id))
     let conversation = released ? null : row.conversation
     if (freshOwner && conversation?.id !== freshOwner)
@@ -931,16 +1310,17 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const notice = title && prefs.prefix === true ? titleNotice(title) ??
       (!titleClaims(title) && conversation && stripPrefix(conversation.title) !== conversation.title ? '尚未核实此会话的完整关联，可同步会话标题' : undefined) : undefined
     return { ...base, number: prefs.numbering === true ? row.number : null, claimVersion: current, claimOwner: freshOwner, claimExact: proof?.id === null || row.claimExact, conversation,
-      ...(!row.completedAt && (released || freshOwner && row.stage === '待领取') ? { stage: released ? '待领取' : '进行中' } : {}), pending: Boolean(retry || feedback?.startRetry),
+      ...(!row.completedAt && (released && row.stage !== '待核实' || freshOwner && row.stage === '待领取') ? { stage: released ? '待领取' : '进行中' } : {}), pending: Boolean(retry || feedback?.startRetry),
       ...(feedback ? { claimFeedback: feedback } : {}), ...(notice ? { titleNotice: notice } : {}) }
   }
 
   async function syncTaskTitle(guid: string, id: string) {
     if (prefs.prefix !== true) fail('会话进度前缀已关闭')
     if (owner(await get(guid)) !== id) fail('任务归属已变，请刷新后重试')
+    await checkCurrent()
     const state = local.get(conversationKey(id)) as ConversationState | undefined
     if (!state) {
-      await pin(id, false)
+      pin(id, false)
     }
     return { problem: await syncTitle(id, false, 'page') ?? null }
   }
@@ -950,10 +1330,15 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const record = startRecord(guid)
     if (!record || record.id !== id) return
     if (record.state === 'unknown') return '开工结果待核实，请打开原会话查看'
+    try { await checkCurrent() } catch (error) { return problem(error) }
     local.set(key, { ...record, state: 'unknown' })
     try {
       const result = await host.call('conversations.send', { id, text: record.text })
-      if (result.ok) { local.delete(key); return }
+      if (result.ok) {
+        await verifyWrite(checkCurrent)
+        local.delete(key)
+        return
+      }
       local.set(key, { ...record, state: 'rejected' })
       return '智能体没能开工：' + result.message + '。可在原任务补发开工消息'
     } catch (error) {
@@ -983,6 +1368,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const intent = bindingIntent(guid)
     if (intent && (intended(intent) !== retry.id || typeof intent !== 'string' && intent.attempt !== attempt))
       fail('本机关联尝试已变，请重新核实')
+    await checkCurrent()
     if (intent) local.delete(bindingWriteKey(guid))
     const start = local.get(startKey(guid)) as StartRecord | undefined
     if (start && start.id === retry.id) local.delete(startKey(guid))
@@ -1006,6 +1392,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     }
     const latest = await get(guid)
     if (!isExplicitlyEmpty(latest) || snapshot(latest) !== snapshot(task)) fail('任务刚刚发生变化，请重新核实')
+    await checkCurrent()
     const { creating: _, attemptedAt: _old, ...remaining } = retry
     updatePending(guid, { ...remaining, attempt: randomUUID(), creating: false })
     bumpClaim(guid)
@@ -1021,31 +1408,41 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const binding = local.get(bindKey(guid)) as { id: string; list: string; snapshot: string; title: string } | undefined
     if (binding && binding.id !== id) fail('另一会话正在核实领取结果，请先完成当前领取')
     if (owner(task) === id) {
+      await checkCurrent()
       if (binding) {
         if (local.get(bindingWriteKey(guid))) local.delete(bindingWriteKey(guid))
         themeFor(id, binding.title)
-        await setLink(guid, id, '进行中', undefined, binding.list)
+        setLink(guid, id, '进行中', undefined, binding.list)
         local.delete(bindKey(guid))
       }
       const previous = await recoverLink(task, id)
       return { ...briefly(task), conversation: id, stage: base(task, null, false, previous).stage, guide: await workGuide(task, previous?.list) }
     }
-    const known = await effective(task)
-    const eligible = known.filter((at) => conversation.projects.some((project) => inProject(project, mapAt(at))))
+    if (!task.membershipsKnown || !task.groupKnown) fail('任务的清单或分组待核实，请重新读取后重试')
+    if (!isExplicitlyEmpty(task)) fail('飞书没有向此任务提供可核实的「Antumi 会话」字段或完成状态')
+    const known = await effective(task, false, true)
+    const mapped = await limited(known, async (at) => ({ at, directory: await verifyDirectory(at) }))
+    const eligible = mapped.filter(({ directory }) => conversation.projects.some((project) => inProject(project, directory))).map(({ at }) => at)
     if (eligible.length !== 1) fail('无法确定与当前会话一致的工作目录。请核对任务归属或从待办页选择目录')
     await usableSessionField(task)
+    await checkCurrent()
     if (confirmField) local.set(sessionConsent(), true)
     if (local.get(sessionConsent()) !== true) fail('请先确认向飞书写入「Antumi 会话」字段')
     const list = eligible[0]!.list
     if (binding && binding.snapshot !== snapshot(task)) fail('待核实的领取归属或负责人已变化，请在原会话核对')
-    await pin(id, false)
     local.set(bindKey(guid), binding ?? { id, list, snapshot: snapshot(task), title: task.title })
     await bind(task, id, conversation.title, false, true, task.parent && !task.where.length ? async (current) => {
       const live = await effective(current, true)
       if (!same(known, live)) fail('父任务的工作目录已经变化，请重新读取后重试')
-    } : undefined)
+    } : undefined).catch((error: unknown) => {
+      // Keep uncertain attempts routed to this account so a retry can only verify the original write.
+      if (local.get(bindingWriteKey(guid)) || !(error instanceof OperationGuardError)) pin(id, false)
+      else if (!binding) local.delete(bindKey(guid))
+      throw error
+    })
+    pin(id, false)
     themeFor(id, binding?.title ?? task.title)
-    await setLink(guid, id, '进行中', undefined, list)
+    setLink(guid, id, '进行中', undefined, list)
     local.delete(bindKey(guid))
     bumpClaim(guid)
     local.delete(feedbackKey(guid))
@@ -1058,7 +1455,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     let record = await link(guid)
     if (held && held !== id) fail(`已被别的会话领取：${sessionOf(task, sessionField)}`)
     if (!held && to === '已释放' && (local.get(releaseKey(guid)) === id || (record?.id === id && record.stage === '已释放'))) {
-      await setLink(guid, id, to)
+      await checkCurrent()
+      setLink(guid, id, to)
       if (local.get(releaseKey(guid)) === id) local.delete(releaseKey(guid))
       local.delete(feedbackKey(guid))
       local.delete(startKey(guid))
@@ -1068,7 +1466,11 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (held !== id) fail('这个会话还没有领取这条任务，先领取')
     record = await recoverLink(task, id)
     if (await pending(guid) || local.get(bindKey(guid)) || local.get(`${namespace}move:${guid}`)) fail('请先确认或重试未完成的领取或归属变更')
-    if (to === '已完成' && task.completedAt) { await setLink(guid, id, to); return { task: guid, stage: to } }
+    if (to === '已完成' && task.completedAt) {
+      await checkCurrent()
+      setLink(guid, id, to)
+      return { task: guid, stage: to }
+    }
     if (to !== '已释放') assertAvailable(task, id)
     const current = base(task, null, false, record).stage
     if (to === '已完成') {
@@ -1085,8 +1487,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       }
       const parent = task.parent ? await api.get(task.parent) : null
       await api.complete(guid)
-      if (!recall(await api.get(guid)).completedAt) fail('未能核实飞书任务已完成')
-      if (parent && Boolean(parent.completedAt) !== Boolean((await api.get(parent.guid)).completedAt)) {
+      if (!recall(await verifyWrite(() => api.get(guid))).completedAt) fail('未能核实飞书任务已完成')
+      if (parent && Boolean(parent.completedAt) !== Boolean((await verifyWrite(() => api.get(parent.guid))).completedAt)) {
         fail('子任务已完成，但飞书上的主任务状态也发生了变化，请在飞书核实')
       }
     }
@@ -1094,17 +1496,19 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       const now = await get(guid)
       if (snapshot(now) !== snapshot(task)) fail('任务已变化，请重新确认')
       // 先保留恢复所需状态。若写入响应丢失，重读字段即可区分已释放和待重试。
+      await checkCurrent()
       local.set(releaseKey(guid), id)
       await api.patch(guid, { custom_fields: [{ guid: sessionField, text_value: '' }] })
-      if (owner(recall(await api.get(guid)))) fail('未能核实飞书已解除会话关联')
-      await setLink(guid, id, to)
+      if (owner(recall(await verifyWrite(() => api.get(guid))))) fail('未能核实飞书已解除会话关联')
+      setLink(guid, id, to)
       local.delete(releaseKey(guid))
       local.delete(feedbackKey(guid))
       local.delete(startKey(guid))
       bumpClaim(guid)
     } else {
       if (to === '待验收' && !input.summary) fail('缺少 summary')
-      await setLink(guid, id, to, input.summary)
+      await checkCurrent()
+      setLink(guid, id, to, input.summary)
     }
     return { task: guid, stage: to, ...(input.summary ? { summary: input.summary } : {}) }
   }
@@ -1113,12 +1517,16 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const task = await get(guid)
     assertAvailable(task, id)
     if (owner(task) !== id) fail('这个会话还没有领取这条任务，先领取')
-    const { comment, ...patch } = changes
+    const { comment, summary, description } = changes
+    const patch = {
+      ...(summary !== undefined && (!task.titleKnown || summary !== task.title) ? { summary } : {}),
+      ...(description !== undefined && (!task.descriptionKnown || normalizeDescription(description) !== task.description) ? { description } : {})
+    }
     if (Object.keys(patch).length) {
       await api.patch(guid, patch)
-      const now = recall(await api.get(guid))
-      if ((patch.summary !== undefined && patch.summary !== now.title) ||
-          (patch.description !== undefined && patch.description.replaceAll('\\n', '\n') !== now.description)) fail('飞书未确认全部更新')
+      const now = recall(await verifyWrite(() => api.get(guid)))
+      if ((patch.summary !== undefined && (!now.titleKnown || patch.summary !== now.title)) ||
+          (patch.description !== undefined && (!now.descriptionKnown || normalizeDescription(patch.description) !== now.description))) fail('飞书未确认全部更新')
     }
     if (comment) await writeComment(guid, comment)
     return { task: guid, updated: Object.keys(patch), comment: Boolean(comment) }
@@ -1138,13 +1546,15 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (previous && (!same(previous.source, source) || !same(previous.target, target))) fail('此任务有未完成的归属变更，请用原参数重试')
     if (!previous && ((source && same(source, target)) || (!source && positions(task).some((at) => same(at, target))))) return briefly(task)
     const plan = previous ?? moving(task, source, target)
-    if (!previous) await local.set(key, plan)
+    await checkCurrent()
+    if (!previous) local.set(key, plan)
     task = await applyMove(task, plan, id)
     await finishMove(task, plan, true, confirmNote)
+    await checkCurrent()
     local.set(receiptKey, plan)
     local.delete(key)
     const record = await link(guid)
-    if (record?.id === id) await setLink(guid, id, record.stage, record.summary, target.list)
+    if (record?.id === id) setLink(guid, id, record.stage, record.summary, target.list)
     return { ...briefly(task), where: positions(task), guide: await workGuide(task, target.list) }
   }
 
@@ -1185,12 +1595,13 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     return [...new Set([...linked, ...seen])]
   }
   async function recoverLink(task: Task, id: string) {
-    await pin(id, false)
+    await checkCurrent()
+    pin(id, false)
     themeFor(id, task.title)
     const record = await link(task.guid)
     if (record?.id === id) return record
     const stage = task.completedAt ? '已完成' : base(task, null, false).stage as '待验收' | '进行中'
-    await setLink(task.guid, id, stage)
+    setLink(task.guid, id, stage)
     return link(task.guid)
   }
   const snapshotKey = (guid: string) => namespace + 'title-task:' + guid
@@ -1249,6 +1660,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       }
       const { conversation } = await host.call('conversations.get', { id })
       if (conversation.archived) return
+      await checkCurrent()
       const possibleBodies = actual.map(({ task, record }) => titleBody(task, record?.list))
       if (state.theme && actual.length !== 1) possibleBodies.push(state.theme)
       const history = observeTitle(id, conversation.title, possibleBodies)
@@ -1283,6 +1695,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
           local.set(titleNoticeKey(id), message)
           return message
         }
+        await verifyWrite(checkCurrent)
         saveTitleHistory(id, { observed: title, prefix: phase, ...(manual === undefined ? {} : { manual }) })
       }
       if (!uncertainty) {
@@ -1320,12 +1733,13 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       if (field.type !== type) fail('所选字段类型不匹配')
       const attach = namespace + 'field-attach:' + list.id + ':' + configured
       if (local.get(attach)) fail('上次关联字段的结果待核实，请在飞书核对后重试')
+      await checkCurrent()
       local.set(attach, true)
       try { await api.addField(configured, list.id) } catch (error) {
         if (rejectedWrite(error)) local.delete(attach)
         throw error
       }
-      if (!(await api.listFields(list.id)).some(({ guid, type: actual }) => guid === configured && actual === type)) fail('未能核实字段加入目标清单')
+      if (!(await verifyWrite(() => api.listFields(list.id))).some(({ guid, type: actual }) => guid === configured && actual === type)) fail('未能核实字段加入目标清单')
       local.delete(attach)
       return configured
     }
@@ -1334,7 +1748,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (matches[0]?.guid) return String(matches[0].guid)
     const key = `${namespace}field:${kind}:${list.id}`
     if (await local.get(key)) fail('上次字段创建结果待核实，请在飞书核对后重新查找字段')
-    await local.set(key, true)
+    await checkCurrent()
+    local.set(key, true)
     const { custom_field } = await api.createField(list.id, name, type).catch((error: unknown) => {
       if (rejectedWrite(error)) local.delete(key)
       throw error
@@ -1343,20 +1758,16 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     return String(custom_field.guid)
   }
 
-  return { api, owner, link, board, async detail(guid: string) { return row(await get(guid), false) }, childRows, candidates, read, ignore, restore, preview, claimPage, claimStatus, claimFeedback, viewFeedback, syncTaskTitle, retryStart, clearPageConflict, abandonCreation, claim, transition, edit, moveTool,
+  return { api, checkCurrent, owner, link, board, detail, readThrough, childRows, candidates, read, ignore, restore, preview, claimPage, claimStatus, claimFeedback, viewFeedback, syncTaskTitle, retryStart, clearPageConflict, abandonCreation, claim, transition, edit, moveTool,
     backfill, authorizeNumbers, associationIds, fieldSetup, discoverSession, syncTitle, titleNotice, writeComment, get, async confirmSession() {
       if (!sessionField) fail('请先指定「Antumi 会话」字段')
-      await local.set(sessionConsent(), true)
+      await checkCurrent()
+      local.set(sessionConsent(), true)
     } }
 }
 
 export function point(context: Context, id: string, title: string) {
   return context.host.call('notify', { title: '点这里打开会话', body: title.slice(0, 300), open: { kind: 'conversation', id } })
-}
-
-export async function checkSaved(context: Context, account: Account) {
-  const saved = await savedAccount(context, account.profile)
-  if (!saved || saved.revision !== account.revision) fail('请先保存此账号的设置，或重新刷新后再操作')
 }
 
 export const taskIds = (value: unknown): string[] => Array.isArray(value) ? [...new Set(value.map((id) => {

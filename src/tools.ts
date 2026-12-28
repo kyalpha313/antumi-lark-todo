@@ -1,18 +1,23 @@
 import { PluginError, type PluginCallFields } from '@antumi/plugin-sdk'
 import { BudgetError, requireTime, withBudget } from './budget.js'
-import { isLimit } from './rate.js'
-import { invalidateViews } from './reads.js'
+import { isLimit, OperationGuardError } from './rate.js'
+import { invalidateViews, VIEW_CHANGED } from './reads.js'
 import { regulatedLark, type Transport } from './rate.js'
 import { serial, storage } from './storage.js'
-import { activeAccount, savedAccount, scope, type LegacyReader } from './config.js'
+import { activeAccount, checkSaved, savedAccount, scope, writeAccess, type LegacyReader } from './config.js'
+import { accessMessage, WRITE_ACCESS } from './access.js'
 import { readLegacy, runLark, type Lark } from './lark.js'
 import { field, membership } from './pages.js'
 import { guidOf } from './todos.js'
-import { checkSaved, conversationKey, problem, taskIds, work } from './work.js'
+import { conversationKey, problem, taskIds, work } from './work.js'
+import { profileGuard, type ProfileReader } from './profiles.js'
+import type { Account } from './row.js'
+import { viewScope } from './view-evidence.js'
 
 type Args = Record<string, unknown>
 type Context = PluginCallFields & { conversationId?: string | undefined }
 const show = (value: unknown) => JSON.stringify(value)
+const TEXT_LIMIT = 50_000 // SDK 0.22 serialized tool response limit.
 type Outcome = { task: string; status: string; result?: unknown; reason?: string; next?: string; titleProblem?: string }
 
 export function batchReceipt(outcomes: Outcome[]) {
@@ -39,28 +44,57 @@ const requiredId = (context: Context) => {
   return context.conversationId
 }
 
-export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLegacy, transport: Transport = regulatedLark) {
+export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLegacy, transport: Transport = regulatedLark, profiles?: ProfileReader) {
+  const linkedProfile = (context: Context) => {
+    const linked = context.conversationId && storage(context).get(conversationKey(context.conversationId))
+    return (linked as { profile?: string } | undefined)?.profile || undefined
+  }
   const accountFor = async (context: Context) => {
-    if (context.conversationId) {
-      const linked = storage(context).get(conversationKey(context.conversationId)) as { profile?: string } | undefined
-      if (linked?.profile) {
-        const account = await savedAccount(context, linked.profile)
-        if (!account) throw new PluginError('找不到此会话关联的飞书账号设置')
-        return account
+    const linked = linkedProfile(context)
+    return (linked && await savedAccount(context, linked)) || activeAccount(context, legacy, linked)
+  }
+  const mutationGuard = (context: Context, account: Account) => profileGuard(context, account, profiles, () => {
+    checkSaved(context, account)
+    const selected = linkedProfile(context) ?? storage(context).get('v4:active')
+    if (selected !== account.profile) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+  })
+  const projectScope = async (context: Context) =>
+    [...new Set((await context.host.call('conversations.get', { id: requiredId(context) })).conversation.projects)].sort()
+  const reader = (context: Context, account: Account) => {
+    const signature = viewScope(context, account)
+    const check = profileGuard(context, account, profiles)
+    return {
+      service: work(context, account, lark, transport, check),
+      assertCurrent() {
+        const selected = linkedProfile(context) ?? storage(context).get('v4:active')
+        const access = writeAccess(context, account)
+        if ((selected !== account.profile && !(typeof selected !== 'string' && account.legacySource)) ||
+            access?.reason === 'settings_changed' || viewScope(context, account) !== signature) throw new PluginError(VIEW_CHANGED)
+        return access
+      },
+      async validate(projects?: string[] | null) {
+        try {
+          if (projects && JSON.stringify(await projectScope(context)) !== JSON.stringify(projects)) throw new PluginError(VIEW_CHANGED)
+          await check?.()
+          const current = await accountFor(context)
+          if (viewScope(context, current) !== signature) throw new PluginError(VIEW_CHANGED)
+        } catch {
+          context.signal.throwIfAborted()
+          throw new PluginError(VIEW_CHANGED)
+        }
       }
     }
-    return activeAccount(context, legacy)
   }
   const change = async <T>(args: Args, original: Context, action: (service: ReturnType<typeof work>, id: string, guid: string) => Promise<T>, updateTitle: boolean | 'append' = false) => {
     const context = withBudget(original, 49_500)
     if (args.confirmed !== true) throw new PluginError('请先取得用户对所选任务及此项操作的明确授权，再传入 confirmed=true')
     const id = requiredId(context)
-    const profile = (await accountFor(context)).profile
+    const account = await accountFor(context)
+    const { profile } = account
     return serial(context, scope(profile), () => serial(context, conversationKey(id), async () => {
-      const account = await accountFor(context)
-      if (profile !== account.profile) throw new PluginError('会话账号已变化，请重新读取任务')
-      await checkSaved(context, account)
-      const service = work(context, account, lark, transport)
+      const check = mutationGuard(context, account)
+      await check?.()
+      const service = work(context, account, lark, transport, check)
       const tasks = taskIds(args.tasks)
       if (args.task !== undefined) tasks.unshift(guidOf(field(args, 'task')))
       if (!tasks.length) throw new PluginError('请明确指定 task 或 tasks')
@@ -82,7 +116,7 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
           results.push({ task: guid, status: '已处理', result: await resultFor(guid) })
         } catch (error) {
           const reason = problem(error)
-          if (error instanceof BudgetError || isLimit(error) || context.signal.aborted) {
+          if (error instanceof BudgetError || error instanceof OperationGuardError || isLimit(error) || context.signal.aborted) {
             deferred = reason
             results.push({ task: guid, status: '待继续', reason, next: '先用 read_todo 核实此任务，再用原操作继续' })
           } else results.push({ task: guid, status: reason.includes('已忽略') ? '已跳过' : '失败', reason, next: '核实原因后按 GUID 重试' })
@@ -100,18 +134,45 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
   }
   return {
     async list_todos(args: Args, context: Context) {
-      const service = work(context, await accountFor(context), lark, transport)
-      if (args.all === true) return show(await service.candidates(null))
-      const { conversation } = await context.host.call('conversations.get', { id: requiredId(context) })
-      if (!conversation.projects.length) throw new PluginError('这个会话没有选项目，可用 all 列出全部待办')
-      return show(await service.candidates(conversation.projects))
+      const account = await accountFor(context)
+      const { service, validate, assertCurrent } = reader(context, account)
+      const projects = args.all === true ? null : await projectScope(context)
+      if (projects?.length === 0) throw new PluginError('这个会话没有选项目，可用 all 列出全部待办')
+      const data = await service.candidates(projects).finally(() => validate(projects))
+      const access = assertCurrent()
+      const text = show({ ...data, writeAccess: access })
+      if (text.length <= TEXT_LIMIT) return text
+      const tasks: Pick<typeof data.tasks[number], 'id' | 'title' | 'stage'>[] = []
+      const partial = { tasks, ignored: data.ignored, writeAccess: access,
+        partial: data.partial, warning: data.warning && { ...data.warning, message: data.warning.message.slice(0, 500) },
+        total: data.tasks.length, omitted: data.tasks.length, unresolvedCount: data.unresolved?.length ?? 0,
+        note: '结果超出工具回执长度，仅展示部分任务和简要字段。',
+        next: '在待办页或飞书查看完整列表，使用 read_todo 按 GUID 查看详情。如有待核实分组，请在飞书确认归属。' }
+      let remaining = TEXT_LIMIT - show(partial).length
+      for (const { id, title, stage } of data.tasks) {
+        const item = { id, title: title.slice(0, 240), stage }
+        remaining -= show(item).length + 1
+        if (remaining < 0) break
+        tasks.push(item)
+      }
+      return show({ ...partial, omitted: data.tasks.length - tasks.length })
     },
     async read_todo(args: Args, context: Context) {
-      const data = await work(context, await accountFor(context), lark, transport).read(guidOf(field(args, 'task')))
-      const text = show(data)
-      if (text.length <= 50_000) return text
-      return show({ id: data.id, title: data.title.slice(0, 1000), stage: data.stage, guide: data.guide,
-        description: data.description.slice(0, 20_000), note: '正文、评论及子项超出工具回执长度，可在飞书查看' })
+      const account = await accountFor(context)
+      const { service, validate, assertCurrent } = reader(context, account)
+      const data = await service.read(guidOf(field(args, 'task'))).finally(() => validate())
+      const access = assertCurrent()
+      const text = show({ ...data, writeAccess: access })
+      if (text.length <= TEXT_LIMIT) return text
+      const partial = { id: data.id, title: data.title.slice(0, 1000), stage: data.stage, guide: data.guide.slice(0, 4000),
+        description: '', note: '结果超出工具回执长度，仅显示部分详情。', next: '在飞书查看完整正文、评论和子项。', writeAccess: access }
+      let low = 0, high = Math.min(data.description.length, TEXT_LIMIT)
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2)
+        if (show({ ...partial, description: data.description.slice(0, mid) }).length <= TEXT_LIMIT) low = mid
+        else high = mid - 1
+      }
+      return show({ ...partial, description: data.description.slice(0, low) })
     },
     claim_todo: (args: Args, context: Context) => change(args, context, (service, id, task) => service.claim(task, id, args.confirm_field === true), 'append'),
     append_todos: (args: Args, context: Context) => change(args, context, (service, id, task) => service.claim(task, id, args.confirm_field === true), 'append'),
@@ -121,10 +182,9 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const account = await accountFor(context)
       const scoped = withBudget(context, 49_500)
       return serial(scoped, scope(account.profile), () => serial(scoped, conversationKey(id), async () => {
-        const current = await accountFor(scoped)
-        if (current.profile !== account.profile) throw new PluginError('会话账号已变化，请重新读取')
-        await checkSaved(scoped, current)
-        const titleProblem = await work(scoped, current, lark, transport).syncTitle(id, false, 'tool')
+        const check = mutationGuard(scoped, account)
+        await check?.()
+        const titleProblem = await work(scoped, account, lark, transport, check).syncTitle(id, false, 'tool')
         return show({ conversation: id, titleProblem: titleProblem ?? null })
       }))
     },

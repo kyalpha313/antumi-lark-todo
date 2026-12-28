@@ -1,3 +1,5 @@
+import type { WriteAccess } from './access.js'
+
 export type Directory = {
   id: string; name: string; path: string | null; legacyFolder?: string; hidden: boolean; missing: boolean
   groups: Group[]; numberField: string; guide?: string
@@ -8,7 +10,12 @@ export type Preferences = {
   archive: 0 | 7 | 14 | 30; recent: 7 | 30 | 90; extra: string[]; zone: string
   numbering: boolean; interval: 0 | 30 | 120 | 1440; oldNumberComment: boolean; guide: string
 }
-export type Account = { profile: string; sessionField: string; prefs: Preferences; lists: Directory[]; revision: number; legacy?: true; legacySource?: string; onboarded?: true }
+export type Account = { profile: string; profileIdentity?: string; sessionField: string; prefs: Preferences; lists: Directory[]; revision: number; legacy?: true; legacySource?: string; onboarded?: true }
+export type ProfileMetadata = { profile: string; identity: string; label: string; active: boolean; tokenStatus: 'valid' | 'expired' | 'missing' | 'unknown' }
+export type ProfileCatalog =
+  | { available: true; entries: ProfileMetadata[]; problem: '' }
+  | { available: false; entries: ProfileMetadata[]; problem: string; reason: 'unsupported' | 'failed' }
+export type NumberFieldChoice = { id: string; name: string }
 export type Membership = { list: string; group: string | null }
 export type Mode = 'open' | 'done' | 'ignored'
 export type ClaimFeedback = {
@@ -20,11 +27,13 @@ export type ClaimFeedback = {
 export type Row = {
   guid: string; title: string; url: string | null; due: string | null; completedAt: number | null
   where: Membership[]; location: Membership | null; parent: string | null; children: number | null
+  observed?: number
   claimVersion?: number; claimOwner?: string | null; claimExact?: boolean; titleNotice?: string
-  stage: '待领取' | '进行中' | '待验收' | '已完成'; verified: boolean; groupKnown: boolean; ignored: boolean; pending: boolean; startRetry?: boolean; claimFeedback?: ClaimFeedback; number: number | null
+  stage: '待核实' | '待领取' | '进行中' | '待验收' | '已完成'; verified: boolean; groupKnown: boolean; ignored: boolean; pending: boolean; startRetry?: boolean; claimFeedback?: ClaimFeedback; number: number | null
   conversation: { id: string; title: string; waiting: boolean; gone: boolean } | null
 }
-export type Board = { profile: string; lists: Directory[]; rows: Row[]; recent: number; zone: string; stale?: { message: string; retryAt?: number } }
+export type Board = { profile: string; lists: Directory[]; rows: Row[]; recent: number; zone: string; writeAccess?: WriteAccess; partial?: boolean; familyRevision?: number; syncedAt?: number; scope?: string; warning?: { message: string; retryAt?: number }; stale?: { message: string; retryAt?: number } }
+export type BoardReply = Board | { profile: string; writeAccess?: WriteAccess; loadError: string }
 export type Family = { rows: Row[]; total: number; done: number; complete: boolean }
 export type AgentChoice = {
   key: string; kind: string; label: string; issue: string; profileId?: string; profileName?: string

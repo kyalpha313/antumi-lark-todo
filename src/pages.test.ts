@@ -104,7 +104,7 @@ describe('刷新清单', () => {
     await made.page('refresh_lists', active)
     expect(Boolean(made.local.get('v4:account:fixture'))).toBe(false)
     const draft = (await made.page<Settings>('settings')).account
-    await made.page('save_settings', { draft })
+    await made.page('save_settings', { draft, confirmLegacyImport: true })
     expect(made.local.get('v4:account:fixture')).toMatchObject({ legacy: true, profile: 'fixture', revision: 1 })
   })
 })
@@ -294,7 +294,7 @@ describe('字段初始化与页面开工', () => {
     const first = account()
     first.sessionField = ''
     const made = setup({ first })
-    const discovered = await made.page<Account>('discover_session', active)
+    const discovered = await made.page<Account>('discover_session', { ...active, revision: first.revision })
     expect(discovered.sessionField).toBe(FIELD)
     expect(made.local.get('v4:account:fixture')).toMatchObject({ sessionField: FIELD })
     expect(made.calls.every(({ cmd }) => cmd === 'task custom_fields list')).toBe(true)
@@ -305,10 +305,10 @@ describe('字段初始化与页面开工', () => {
     first.sessionField = ''
     const made = setup({ first })
     made.fields.set('L3', [{ guid: 'wrong', name: 'Antumi 会话', type: 'number' }])
-    await expect(made.page('discover_session', active)).rejects.toThrow('同名')
+    await expect(made.page('discover_session', { ...active, revision: first.revision })).rejects.toThrow('同名')
     expect(made.local.get('v4:account:fixture')).toMatchObject({ sessionField: '' })
     made.fields.clear()
-    const result = await made.page<{ account: Account }>('setup_field', { ...active, confirm: true, list: 'L1' })
+    const result = await made.page<{ account: Account }>('setup_field', { ...active, revision: first.revision, confirm: true, list: 'L1' })
     expect(result.account.sessionField).toBe('created-field')
     expect(made.local.get('v4:account:fixture')).toMatchObject({ sessionField: 'created-field' })
   })
@@ -397,7 +397,7 @@ describe('验收回归 · 归档和领取行', () => {
     const made = setup({ first })
     made.fields.clear()
     made.limits.push({ cmd: 'task custom_fields create', remaining: 1, error: new Error('403 permission denied') })
-    const args = { ...active, list: 'L1', kind: 'session', confirm: true }
+    const args = { ...active, revision: first.revision, list: 'L1', kind: 'session', confirm: true }
     await expect(made.page('setup_field', args)).rejects.toThrow('403')
     await expect(made.page('setup_field', args)).resolves.toMatchObject({ account: { sessionField: 'created-field' } })
     expect(made.calls.filter(({ cmd }) => cmd === 'task custom_fields create')).toHaveLength(2)
@@ -695,18 +695,20 @@ describe('本账号的新会话智能体设置', () => {
     await made.page('save_settings', { draft: account })
   }
 
-  it.each(['claude', 'codex'] as const)('迁移沿用 0.3 的 %s 设置，新账号等待选择', async (agent) => {
-    const made = setup({ first: null, legacy, settingsAgent: agent })
+  it.each(['claude', 'codex'] as const)('旧档案须显式保存 %s 后才能创建新会话', async (agent) => {
+    const made = setup({ first: null, legacy })
     const preview = await made.page<Settings>('settings')
-    expect(preview.legacy?.prefs.agent).toBe(agent)
-    await made.page('save_settings', { draft: preview.account })
+    expect(preview.legacy?.prefs.agent).toBe('')
+    await made.page('save_settings', { draft: preview.account, confirmLegacyImport: true })
     expect((await made.page<Settings>('settings', { profile: 'new-account' })).account.prefs.agent).toBe('')
+    expect((await made.preview()).agentError).toContain('请选择并保存')
+    await setAgent(made, agent)
     await made.claim(await made.preview())
     expect(creates(made)).toEqual([agent])
   })
 
-  it('已保存的账号各自生效，宿主的迁移初值不会改写它们', async () => {
-    const made = setup({ settingsAgent: 'claude' })
+  it('已保存的账号保留各自的智能体设置', async () => {
+    const made = setup()
     const other = account('other-account')
     other.prefs.agent = 'claude'
     made.local.set('v4:account:other-account', JSON.parse(JSON.stringify(other)))

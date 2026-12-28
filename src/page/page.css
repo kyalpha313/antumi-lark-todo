@@ -14,6 +14,10 @@ button:hover:enabled { background: var(--fill); }
 button:disabled { opacity: .5; cursor: default; }
 button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 button[aria-pressed='true'] { background: var(--fill-2); font-weight: 600; }
+.list-fold { display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 6px; border-color: transparent; font: inherit; text-align: left; white-space: normal; }
+.list-fold::before { content: ''; flex: none; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.list-fold[aria-expanded='false']::before { transform: rotate(-45deg); }
+.list-fold-name { flex: 1; overflow-wrap: anywhere; }
 .row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .main { flex: 1; min-width: 0; }
 .name { display: block; max-width: 100%; padding: 0; border: 0; border-radius: 2px; overflow-wrap: anywhere; font-size: 14px; text-align: left; white-space: normal; }
@@ -51,3 +55,17 @@ nav { margin-bottom: 12px; }
 .primary { background: var(--fill-2); }
 @media (max-width: 480px) { main { padding: 16px 10px; } .row { gap: 4px; } .action { max-width: 78%; } dialog { padding: 12px; } }
 .field textarea { width: 100%; padding: 6px; resize: vertical; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; font: inherit; }
+.settings-dialog { width: min(760px, calc(100% - 20px)); }
+.settings-dialog .primary { background: #a84d22; color: #fff; border-color: #a84d22; }
+.settings-dialog .primary:hover:enabled { background: #913e19; }
+.settings-dialog .directory, .settings-dialog details { overflow-wrap: anywhere; }
+.settings-columns { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.2fr) minmax(0, .9fr); align-items: start; gap: 8px; }
+.settings-columns .field { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.settings-columns .list-expand { text-align: left; min-width: 0; white-space: normal; }
+.settings-list-detail { margin-top: 6px; padding-inline-start: 10px; border-inline-start: 1px solid var(--border); }
+.settings-dialog summary { cursor: pointer; padding: 4px 0; }
+.settings-dialog summary:focus-visible { outline: 2px solid var(--focus); }
+@media (max-width: 530px) {
+  .settings-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-columns .list-expand { grid-column: 1 / -1; }
+}
