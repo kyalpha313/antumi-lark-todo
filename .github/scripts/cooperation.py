@@ -4,7 +4,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 
-from github_api import BOT, GitHub, event, require, status
+from github_api import BOT, REPO, GitHub, event, require, status
 
 
 def refs(body):
@@ -38,39 +38,56 @@ def reviewable(pr, issue):
             pr["author_association"] in {"OWNER", "MEMBER", "COLLABORATOR"})
 
 
-def sync_pr(api, data):
-    # A merged PR's live body can change. Only the close event records the merge-time refs.
-    snapshot = data["pull_request"]
-    if snapshot.get("merged") is True:
-        if data["action"] == "closed" and snapshot["base"]["ref"] == "main":
-            for target in sorted(refs(snapshot["body"])):
-                update_issue(api, api.issue(target), merged=True)
-        return
+def main_pr(pr, state):
+    return (pr["state"] == state and pr["base"]["ref"] == "main"
+            and pr["base"]["repo"]["full_name"] == REPO)
 
-    number = data["number"]
-    pr = api.fetch(f"/pulls/{number}")
-    if pr["merged"] or pr["base"]["ref"] != "main":
-        return
-    current = refs(pr["body"])
-    previous = refs(data.get("changes", {}).get("body", {}).get("from"))
-    if pr["state"] == "open":
+
+def merged_refs(api, now):
+    # Replay recent merges to recover from delayed API indexing or coalesced push runs.
+    cutoff = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    merged = {}
+    for pr in api.pages("/pulls", state="closed", base="main", sort="updated", direction="desc"):
+        if pr["updated_at"] < cutoff:
+            break
+        if not main_pr(pr, "closed") or not pr["merged_at"] or pr["merged_at"] < cutoff:
+            continue
+        sha = pr["merge_commit_sha"]
+        require(re.fullmatch(r"[0-9a-f]{40}", sha or ""), "合并提交标识无效")
+        commit = api.fetch(f"/git/commits/{sha}")
+        require(commit["sha"] == sha, "合并提交不匹配")
+        for n in refs(commit["message"]):
+            merged[n] = max(merged.get(n, ""), pr["merged_at"])
+    return merged
+
+
+def sync_prs(api, now):
+    # Use current repository state only. Neither event text nor a PR artifact is evidence.
+    merged = merged_refs(api, now)
+    reviews = {}
+    for pr in api.pages("/pulls", state="open", base="main"):
+        if not main_pr(pr, "open"):
+            continue
         categories = classify(pr["title"])
         if pr["user"]["login"] == "dependabot[bot]":
             categories.add("dependencies")
-        if pr["head"]["ref"].startswith("dependabot/github_actions/"):
-            categories.add("github_actions")
-        if categories:
-            api.fetch(f"/issues/{number}/labels", "POST", {"labels": sorted(categories)})
-    others = None
-    for target in sorted(current | previous):
-        issue = api.issue(target)
-        if issue["state"] != "open" or status(issue) in {"待发布", "已发布"}:
+            if pr["head"]["ref"].startswith("dependabot/github_actions/"):
+                categories.add("github_actions")
+        missing = categories - {label["name"] for label in pr["labels"]}
+        if missing:
+            api.fetch(f"/issues/{pr['number']}/labels", "POST", {"labels": sorted(missing)})
+        for n in refs(pr["body"]):
+            reviews.setdefault(n, []).append(pr)
+
+    # Enumerating issues prevents arbitrary PR references from causing lookups or writes to PRs.
+    for issue in api.pages("/issues", state="open"):
+        n = issue["number"]
+        if "pull_request" in issue or status(issue) in {"已发布", "待发布"}:
             continue
-        if reviewable(pr, issue):
-            if others is None:
-                others = list(api.pages("/pulls", state="open", base="main"))
-            active = any(target in refs(p["body"]) and reviewable(p, issue) for p in others)
-            update_issue(api, issue, review=active)
+        delivered = n in merged and issue["created_at"] <= merged[n]
+        active = any(reviewable(pr, issue) for pr in reviews.get(n, ()))
+        if delivered or active or status(issue) == "待评审":
+            update_issue(api, issue, review=active, merged=delivered)
 
 
 def assignments(api, number):
@@ -133,15 +150,18 @@ def remind(api, now):
                      f"@{record['assignee']['login']} 认领已满 7 天，请更新进度、提交关联 PR，或评论 `/release` 释放。")
 
 
-def main(api, data, trigger):
+def main(api, data, trigger, now=None):
     if trigger == "issues":
         update_issue(api, api.issue(data["issue"]["number"]))
     elif trigger == "issue_comment":
         command(api, data)
-    elif trigger == "schedule":
-        remind(api, datetime.now(timezone.utc))
-    elif trigger == "pull_request_target":
-        sync_pr(api, data)
+    elif trigger in ("push", "workflow_dispatch", "schedule"):
+        if trigger != "schedule" and data.get("ref") not in ("main", "refs/heads/main"):
+            return
+        now = now or datetime.now(timezone.utc)
+        sync_prs(api, now)
+        if trigger == "schedule" and data["schedule"] == "17 3 * * *":
+            remind(api, now)
     else:
         raise ValueError("不支持的触发器")
 
