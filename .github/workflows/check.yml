@@ -1,22 +1,60 @@
 name: Check plugin
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
+  policy:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - name: 检查 PR 和提交中的自动关单关键词
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const params = { ...context.repo, pull_number: context.payload.number }
+            const { data: pr } = await github.rest.pulls.get(params)
+            if (pr.head.sha !== context.payload.pull_request.head.sha || pr.commits > 250) {
+              return core.setFailed('PR 已更新或提交超过 250 条，请检查最新提交或拆分 PR')
+            }
+            const commits = await github.paginate(github.rest.pulls.listCommits, { ...params, per_page: 100 })
+            if (commits.length !== pr.commits || commits.at(-1)?.sha !== pr.head.sha) {
+              return core.setFailed('未能核对全部提交')
+            }
+            // 中文旁的英文关键词、HTML 注释和示例也检查。
+            const closing = /\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s*[:：]?\s*(?:https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/|(?:[\w.-]+\/[\w.-]+)?#)\d+/i
+            if ([pr.title, pr.body, ...commits.map(c => c.commit.message)].some(s => closing.test(s))) {
+              core.setFailed('请移除自动关单关键词，改用 Refs #编号（含示例与提交信息）')
+            }
+
   check:
     runs-on: ubuntu-latest
+    concurrency:
+      group: plugin-check-${{ github.ref }}
+      cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: 协作流程离线测试
+        run: python3 -B -m unittest discover -s .github/scripts
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run check
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: plugin
           path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
