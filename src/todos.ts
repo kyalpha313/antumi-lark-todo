@@ -107,7 +107,8 @@ function normalize(task: Json, guid: string, detail: boolean, fallback = new Map
   const membership = membershipEvidence(task, fallback, detail)
   return {
     guid, version: taskVersion(task.updated_at),
-    fieldsOmitted: detail && task.guid === guid && !Object.hasOwn(task, 'custom_fields'),
+    validFieldSource: detail && task.guid === guid && (!Object.hasOwn(task, 'custom_fields') ||
+      Array.isArray(task.custom_fields) && task.custom_fields.every((field: Json) => typeof field?.guid === 'string' && field.guid.trim())),
     exact: detail, detail: detail || (Array.isArray(task.tasklists) && Array.isArray(task.custom_fields)),
     ...membership, assigneesKnown: Array.isArray(task.members), groupKnown: membership.where.length === membership.knownGroups.length && (membership.where.length > 0 || membership.membershipsKnown),
     hasFields: detail || Array.isArray(task.custom_fields), fieldsReported: Array.isArray(task.custom_fields), completionKnown: completionKnown(task),
@@ -268,6 +269,17 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
       const { custom_field } = await lark('task', 'custom_fields', 'get', '--params', json({ custom_field_guid: guid }))
       if (!custom_field || custom_field.guid !== guid) throw new PluginError('无法核实飞书字段')
       return custom_field as Json
+    },
+    async hasTextField(list: string, field: string, batch?: ReturnType<typeof listBatch>) {
+      const request = (params: Json) => {
+        const read = () => lark('task', 'custom_fields', 'list', '--params', json({ ...params, resource_type: 'tasklist', resource_id: list }))
+        return batch ? batch.fieldPage(list, params, read) : read()
+      }
+      for await (const rows of pageRows(request, () => signal.throwIfAborted())) {
+        const found = rows.find(item => item?.guid === field)
+        if (found) return found.type === 'text'
+      }
+      return false
     },
     listFields: (list: string) => pages((params) => lark('task', 'custom_fields', 'list', '--params', json({ ...params, resource_type: 'tasklist', resource_id: list }))),
     addField: (field: string, list: string) => lark('task', 'custom_fields', 'add', '--params', json({ custom_field_guid: field }), '--data',

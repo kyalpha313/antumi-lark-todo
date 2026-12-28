@@ -253,29 +253,21 @@ it('范围未核实的空快照不显示没有待办', async () => {
   expect(root.textContent).not.toContain('没有未完成的待办')
 })
 
-it('省略字段的任务可逐条核实，核对前禁用提交，核对后只关联一次', async () => {
+it('未赋值任务直接显示领取和忽略，预览无人工核实，仅关联一次', async () => {
   const made = setup({ listing: 'section', task: { version: '42' } })
   made.inspect.detail = (task) => {
     if (!task.custom_fields[0]?.text_value) delete task.custom_fields
     return task
   }
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
-  let reads = 0
-  const root = await mount(async (method, args) => {
-    if (method === 'detail') { reads++; await gate }
-    return made.page(method, args)
-  })
+  const root = await mount(made.page)
   await shows(root, '上次同步成功')
-  const before = await getButton(root, '查看状态')
-  before.click()
-  before.click()
-  expect((await getButton(root, '核实中…')).disabled).toBe(true)
-  release()
-  await shows(root, '飞书未返回会话字段')
-  expect(reads).toBe(1)
-  await press(root, '核实并领取')
-  await shows(root, '我已在飞书确认')
+  await shows(root, '待领取')
+  expect(root.textContent).not.toMatch(/查看状态|待核实|核实并领取/)
+  expect((await getButton(root, '忽略')).disabled).toBe(false)
+  await press(root, '领取')
+  await shows(root, '清单一')
+  await shows(root, '/work/a')
+  expect(root.textContent).not.toContain('我已在飞书确认')
   const submit = await getButton(root, '确认领取')
   expect(submit.disabled).toBe(true)
   for (const item of root.walk()) {
@@ -316,8 +308,51 @@ it('单条详情失败时在原行显示原因和重试操作', async () => {
     if (method === 'detail') throw new Error('403 无读取权限')
     return made.page(method, args)
   })
-  await shows(root, '上次同步成功')
+  await shows(root, '状态未更新')
+  expect(root.textContent).not.toContain('同步成功')
   await press(root, '查看状态')
   await shows(root, '403 无读取权限')
   expect((await getButton(root, '查看状态')).disabled).toBe(false)
+})
+
+it('多批未赋值任务首批可领取，整页无核实按钮，已有会话按等待状态显示', async () => {
+  const made = setup({ listing: 'section', task: { version: '1', session: '旧会话｜c1' }, pageSize: 50 })
+  made.chats.get('c1')!.state = 'waiting'
+  for (let i = 1; i <= 39; i++) {
+    const id = '77777777-2222-4333-8444-' + String(i).padStart(12, '0')
+    made.fixture().set(id, makeTask({ version: '42' }))
+    made.detailFieldsOmitted.add(id)
+  }
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const root = await mount(async (method, args) => {
+    if (method === 'list' && args?.nextBatch) await gate
+    return made.page(method, args)
+  })
+  try {
+    await vi.waitFor(() => expect(root.textContent).toContain('正在分批核实任务'), { timeout: 6000 })
+    expect(root.textContent).toContain('待领取')
+    expect(root.textContent).not.toMatch(/核实并领取|查看状态/)
+  } finally { release() }
+  await vi.waitFor(() => expect(root.textContent).toContain('上次同步成功'), { timeout: 8000 })
+  const buttons = [...root.walk()].filter(n => n.tag === 'button')
+  expect(buttons.filter(n => n.textContent === '领取')).toHaveLength(39)
+  expect(buttons.filter(n => n.textContent === '忽略')).toHaveLength(39)
+  expect(buttons.filter(n => n.textContent === '打开会话')).toHaveLength(1)
+  expect(root.textContent).toContain('等你回复')
+  expect(root.textContent).not.toMatch(/待核实|核实并领取|查看状态/)
+  expect(made.calls.filter(c => c.cmd === 'task custom_fields list')).toHaveLength(1)
+}, 16000)
+
+it('刷新中同档案保留已知状态，最终异常覆盖旧状态，切换范围不保留', async () => {
+  const { duringRefresh } = await import('./read-view.js')
+  const made = setup({ listing: 'complete', task: { session: '会话｜c1' } })
+  const old = await made.page<Board>('list')
+  const pending = { ...old, partial: true, nextBatch: 'next', rows: old.rows.map(r => ({
+    ...r, stage: '待核实' as const, verified: false, conversation: null, claimOwner: undefined
+  })) }
+  expect(duringRefresh(old, pending).rows[0]?.stage).toBe('进行中')
+  expect(duringRefresh(old, { ...pending, nextBatch: undefined }).rows[0]?.stage).toBe('待核实')
+  expect(duringRefresh(old, { ...pending, scope: 'other' }).rows[0]?.stage).toBe('待核实')
+  expect(duringRefresh(old, { ...pending, profile: 'other' }).rows[0]?.stage).toBe('待核实')
 })

@@ -50,3 +50,21 @@ export function familyRequests<T>() {
     }
   }
 }
+
+// A continuation contains fresh rows plus summaries that haven't reached their
+// detail batch yet. Keep only matching, previously resolved rows until it ends.
+export function duringRefresh(previous: Board | undefined, next: Board): Board {
+  if (!next.nextBatch || next.stale || next.warning || !previous?.scope ||
+      previous.scope !== next.scope || previous.profile !== next.profile) return next
+  const byId = new Map(previous.rows.map(row => [row.guid, row]))
+  const rows = next.rows.map(row => {
+    const prior = byId.get(row.guid)
+    if (row.stage !== '待核实' || row.pending || row.claimFeedback || row.conversation || row.statusReason ||
+        !prior?.verified || prior.pending || prior.ignored || prior.claimFeedback ||
+        prior.claimVersion !== row.claimVersion || prior.parent !== row.parent ||
+        prior.location?.list !== row.location?.list || prior.completedAt !== row.completedAt ||
+        (row.groupKnown && row.location?.group !== prior.location?.group)) return row
+    return prior
+  })
+  return { ...next, rows }
+}

@@ -126,7 +126,8 @@ export async function boardRead(context: Context, account: Account, mode: Mode, 
       const { board, families } = await load(publish)
       await assertView(context, account, signature)
       const at = Date.now()
-      const syncedAt = board.warning || board.partial ? (previous?.scope === signature ? previous.board.syncedAt : undefined) : at
+      const unresolved = board.rows.some(row => !row.ignored && (row.stage === '待核实' || !row.groupKnown))
+      const syncedAt = board.warning || board.partial || unresolved ? (previous?.scope === signature ? previous.board.syncedAt : undefined) : at
       const familyRevision = board.familyRevision ?? (previous?.scope === signature ? previous.board.familyRevision : undefined)
       const finished = { ...board, scope: signature, ...(syncedAt ? { syncedAt } : {}), ...(familyRevision ? { familyRevision } : {}) }
       const record = { scope: signature, at, board: finished }

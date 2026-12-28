@@ -52,6 +52,18 @@ export function listBatch(context: Context, account: Account, mode: Mode, refres
     observed: batch.observed, refresh: batch.refresh, attempted, groups: batch.groups,
     get paused() { return paused },
     reserve,
+    // Retain only the configured field's type and the continuation, never other field data.
+    async fieldPage(list: string, params: Json, read: () => Promise<Json>): Promise<Json | typeof YIELD_LIST> {
+      const id = JSON.stringify(['field', list, params.page_token ?? null])
+      if (batch.pages[id]) return batch.pages[id]!
+      if (!reserve()) return YIELD_LIST
+      const page = await read()
+      if (!Array.isArray(page?.items) || typeof page.has_more !== 'boolean')
+        throw new PluginError('飞书未提供完整的字段列表')
+      const items = page.items.filter((f: Json) => f?.guid === account.sessionField)
+        .map(({ guid, type }: Json) => ({ guid, type }))
+      return batch.pages[id] = { items, has_more: page.has_more, page_token: page.page_token }
+    },
     async page(list: string, params: Json, read: () => Promise<Json>): Promise<Json | typeof YIELD_LIST> {
       const id = JSON.stringify([list, params.page_token ?? null])
       if (batch.pages[id]) return batch.pages[id]!

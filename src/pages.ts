@@ -164,7 +164,7 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const args = values(params)
       return locked(args, context, ({ service, task }) => service.claimPage(task(), {
         token: field(args, 'token'), source: membership(args.source), target: membership(args.target), confirm: args.confirm === true,
-        confirmEmpty: args.confirmEmpty === true, skipComment: args.skipComment === true, retryBinding: args.retryBinding === true, ...(typeof args.existing === 'string' ? { existing: args.existing } : {})
+        skipComment: args.skipComment === true, retryBinding: args.retryBinding === true, ...(typeof args.existing === 'string' ? { existing: args.existing } : {})
       }))
     },
     async claim_status(params, context) {
