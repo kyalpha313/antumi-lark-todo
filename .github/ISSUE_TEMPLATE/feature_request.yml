@@ -1,36 +1,36 @@
 name: 功能与体验改进
-description: 提议改进飞书待办插件的工具、页面或流程
+description: 说明使用中的困难和希望达到的效果
+title: "[建议] "
+labels: [enhancement, 待评估]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索已有建议。只需描述使用体验，无需了解内部实现。
+        请使用虚构示例，隐藏任务、账号、路径、标识符和凭据。安全问题请[私密报告](https://github.com/kyalpha313/antumi-lark-todo/security/advisories/new)。
   - type: textarea
     id: problem
     attributes:
-      label: 使用场景与现状
-      description: 在哪个版本、哪个界面，遇到了什么困难？
+      label: 使用场景与困难
+      description: 想完成什么？现在怎么做？哪一步费时或容易出错？
     validations:
       required: true
   - type: textarea
     id: outcome
     attributes:
       label: 期望效果
-      description: 描述用户能看到或操作的结果。涉及默认值时请注明。
-    validations:
-      required: true
-  - type: textarea
-    id: ownership
-    attributes:
-      label: 插件与 Antumi 的分工
-      description: 哪些由插件做，哪些由 Antumi、飞书或主机脚本做？涉及宿主接口限制时请说明。
+      description: 描述希望看到或能操作的结果，涉及默认行为时请说明。
     validations:
       required: true
   - type: textarea
     id: acceptance
     attributes:
-      label: 验收条件
-      description: 用可以观察或测试的例子说明怎样算完成。
+      label: 验收示例
+      description: 举一个具体例子，说明怎样算满足需求。
     validations:
       required: true
   - type: textarea
-    id: evidence
+    id: compatibility
     attributes:
-      label: 参考与附件
-      description: 可附实现位置、文档或脱敏截图。涉及任务内容、主机地址和飞书 ID 请用示例数据。
+      label: 兼容性与其他考虑
+      description: 哪些旧习惯或设置需要保留？有无权限顾虑、替代办法或脱敏截图？

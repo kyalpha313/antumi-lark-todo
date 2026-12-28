@@ -1,0 +1,43 @@
+name: 缺陷反馈
+description: 反馈飞书待办的异常或与预期不符的操作结果
+title: "[缺陷] "
+labels: [bug, 待评估]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索已有问题。公开内容请用虚构数据，遮盖任务正文、账号、标识符、路径和凭据。
+        涉及越权、数据泄露等安全问题请[私密报告](https://github.com/kyalpha313/antumi-lark-todo/security/advisories/new)。
+  - type: input
+    id: environment
+    attributes:
+      label: 使用环境
+      description: 请写插件版本、Antumi 版本、操作系统和安装方式。查不到的可写「未知」。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从哪个界面开始？依次做了什么？偶发问题请说明出现频率。
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果和影响
+      description: 看到了什么？是否影响已有任务或会话？可附脱敏后的报错或截图。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+      description: 同样操作下，怎样判断问题已经解决？
+    validations:
+      required: true
+  - type: textarea
+    id: history
+    attributes:
+      label: 补充线索
+      description: 哪个版本还正常，升级前后有什么变化，有无临时解决办法？

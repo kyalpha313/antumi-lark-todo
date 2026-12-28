@@ -1,0 +1,40 @@
+name: 问题协作
+on:
+  issues:
+    types: [opened, assigned, unassigned, reopened]
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, edited, closed]
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions: {}
+
+jobs:
+  track:
+    if: >-
+      github.repository == 'kyalpha313/antumi-lark-todo' &&
+      (github.event_name != 'issue_comment' ||
+      (!github.event.issue.pull_request &&
+      (github.event.comment.body == '/take' || github.event.comment.body == '/release')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: cooperation-${{ github.event.issue.number || github.event.number || 'reminders' }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      # 只从受保护的主分支加载脚本，PR 的代码、标题、正文和评论均不进入命令。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - run: python3 -B .github/scripts/cooperation.py
+        env:
+          GH_TOKEN: ${{ github.token }}

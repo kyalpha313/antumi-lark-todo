@@ -70,3 +70,9 @@ Agent 根据对话理解范围。插件按明确指定的任务 ID 执行，逐�
 - 请求以账号分开，同账号同一时间只发送一条 CLI 请求，发起间隔至少 320 毫秒。识别飞书限流文字、HTTP 429 和结构化错误，服从服务端重试建议，幂等读取最多尝试三次。写请求由用户按进度核实后重试。超出单次等待预算的补号会报告未完成或部分结果，当前已写的编号继续保留。
 
 使用 Node.js 22.13 或更新版本。安装仓库依赖后，可在插件仓库运行 `npm run typecheck`、`npx --no-install vitest run src/storage.test.ts src/pages.test.ts src/tools.test.ts src/rate.test.ts` 和 `npm run build`。测试使用合成飞书数据、Antumi SDK 测试宿主和由测试控制的时钟。产物为 `dist/antumi-lark-todo-0.4.0.zip`。
+
+版本说明使用 [Release Notes 模板](.github/RELEASE_TEMPLATE.md)，存档在 `docs/releases/`，每个 Release 附上对应版本的 ZIP。
+
+## 参与贡献
+
+[反馈问题或提建议](https://github.com/kyalpha313/antumi-lark-todo/issues/new/choose) · [贡献与发布指南](CONTRIBUTING.md) · [更新记录](CHANGELOG.md) · [私密报告安全问题](SECURITY.md)
