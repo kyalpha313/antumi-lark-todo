@@ -1,0 +1,263 @@
+import { createHash } from 'node:crypto'
+import { agentCatalog, chooseAgent } from './agents.js'
+import { PluginError, type PluginCallFields } from '@antumi/plugin-sdk'
+import path from 'node:path'
+import { readLegacy, validLegacy, type Legacy, type Lark } from './lark.js'
+import { taskApi } from './todos.js'
+import { serial, storage } from './storage.js'
+import { regulatedLark, type Transport } from './rate.js'
+import { MAX_GUIDE } from './guides.js'
+import { defaults, readPreferences } from './preferences.js'
+import type { Account, Directory, Group, Membership, Settings } from './row.js'
+
+export type Context = PluginCallFields
+export type LegacyReader = () => Promise<Legacy | null>
+export const DAY = 86_400_000
+const ACTIVE = 'v4:active'
+const ACCOUNT = 'v4:account:'
+const LEGACY_IMPORTED = 'v4:migration:todo-flow-imported'
+const configKey = (profile: string) => ACCOUNT + encodeURIComponent(profile)
+const catalogKey = (profile: string) => `v4:catalog:${encodeURIComponent(profile)}`
+export const scope = (profile: string) => `v4:profile:${encodeURIComponent(profile)}:`
+export const blank = (profile: string): Account => ({ profile, sessionField: '', prefs: defaults(), lists: [], revision: 0 })
+
+export function migrate(legacy: Legacy, agent: unknown): Account {
+  return {
+    ...blank(legacy.profile), legacy: true, onboarded: true, sessionField: legacy.session_field,
+    prefs: { ...defaults(), agent: typeof agent === 'string' && agent.trim() ? agent.trim() : 'claude', start: true, prefix: true, notify: true, archive: 7,
+      extra: Object.entries(legacy.lists).filter(([name, list]) => name === legacy.crossProjectList || list.guid === legacy.crossProjectList).map(([, list]) => list.guid) },
+    lists: Object.entries(legacy.lists).map(([name, list]) => ({
+      id: list.guid, name, path: list.path ?? null, ...(list.folder ? { legacyFolder: list.folder } : {}),
+      hidden: false, missing: false, numberField: '',
+      groups: Object.entries(list.sections).map(([name, id]) => ({ id, name, missing: false }))
+    }))
+  }
+}
+
+export function profileName(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim() || value.trim().startsWith('-') || /[\u0000-\u001f\u007f]/.test(value) || value.length > 128) {
+    throw new PluginError('请输入有效的飞书 CLI profile 名称')
+  }
+  return value.trim()
+}
+
+const storedAccount = (local: ReturnType<typeof storage>, profile: string) => local.get(configKey(profile)) as Account | undefined
+export const savedAccount = async (context: Context, profile: string): Promise<Account | undefined> => {
+  const raw = storedAccount(storage(context), profile)
+  return raw && { ...raw, prefs: readPreferences(raw.prefs).prefs }
+}
+
+async function legacyPreview(local: ReturnType<typeof storage>, reader: LegacyReader, agent: unknown) {
+  // Previously saved candidate accounts also record legacy provenance.
+  const imported = () => Boolean(local.get(LEGACY_IMPORTED)) ||
+    local.keys(ACCOUNT).some((key) => (local.get(key) as Account | undefined)?.legacy === true)
+  if (imported()) return { account: null, problem: '' }
+  try {
+    const old = await reader()
+    if (!old || imported()) return { account: null, problem: '' }
+    if (!validLegacy(old)) throw new PluginError('0.3 配置格式不对，需要有效的清单、分组和 ID')
+    const account = migrate({ ...old, profile: profileName(old.profile) }, agent)
+    const legacySource = createHash('sha256').update(JSON.stringify([old, account])).digest('hex')
+    return { account: { ...account, legacySource }, problem: '' }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { account: null, problem: `${message}。可在「账号与范围」填写飞书 profile 继续，也可修复旧文件后重新打开设置。` }
+  }
+}
+
+export async function activeAccount(context: Context, legacyReader: LegacyReader = readLegacy, explicit?: string): Promise<Account> {
+  const local = storage(context)
+  const active = () => local.get(ACTIVE)
+  const fromSaved = async (selected: string) => {
+    if (explicit !== undefined && explicit !== selected) throw new PluginError('飞书账号已切换，请刷新后重试')
+    return (await savedAccount(context, selected)) ?? blank(selected)
+  }
+  const selected = active()
+  if (typeof selected === 'string') return fromSaved(selected)
+  const { account, problem } = await legacyPreview(local, legacyReader, context.settings.agent)
+  const latest = active()
+  if (typeof latest === 'string') return fromSaved(latest)
+  if (account && (explicit === undefined || explicit === account.profile)) {
+    // 迁移预览期间仍可只读浏览 0.3 的任务。
+    return account
+  }
+  throw new PluginError(problem || '请先在设置 → 账号与范围选择飞书账号')
+}
+
+export async function* conversations({ host, signal }: Context, archived: boolean, strict = false) {
+  const seen = new Set<string>()
+  let total: number | undefined
+  for (let offset = 0; ; ) {
+    signal.throwIfAborted()
+    const page = await host.call('conversations.list', { limit: 100, offset, archived })
+    if (strict) {
+      total ??= page.total
+      if (total !== page.total || offset + page.conversations.length > total || !page.conversations.length && offset < total)
+        throw new PluginError('Antumi 会话分页未完成，请重新核对')
+      for (const { id } of page.conversations) {
+        if (seen.has(id)) throw new PluginError('Antumi 会话分页有重复，请重新核对')
+        seen.add(id)
+      }
+    }
+    yield* page.conversations
+    offset += page.conversations.length
+    if (!page.conversations.length || offset >= page.total) break
+  }
+}
+
+export async function projects(context: Context): Promise<string[]> {
+  const found = new Set<string>()
+  for (const archived of [false, true]) for await (const chat of conversations(context, archived)) {
+    for (const project of chat.projects) if (path.isAbsolute(project)) found.add(path.normalize(project))
+  }
+  return [...found].sort((a, b) => a.localeCompare(b))
+}
+
+export function storeAccount(context: Context, current: Account, changes: Pick<Account, 'sessionField'>): Account {
+  const updated = { ...current, ...changes, revision: current.revision + 1 }
+  const local = storage(context)
+  const raw = storedAccount(local, updated.profile)
+  local.set(configKey(updated.profile), raw ? { ...raw, ...changes, revision: updated.revision } : updated)
+  return updated
+}
+
+export async function settingsView(context: Context, legacyReader: LegacyReader, profile?: string, includeProjects = true): Promise<Settings> {
+  const local = storage(context)
+  const [active, keys, knownProjects] = await Promise.all([
+    local.get(ACTIVE), local.keys(ACCOUNT), includeProjects ? projects(context) : Promise.resolve([])
+  ])
+  const { account: legacy, problem: legacyProblem } = await legacyPreview(local, legacyReader, context.settings.agent)
+  const current = typeof active === 'string' ? active : legacy?.profile ?? ''
+  const selected = profile ?? current
+  const raw = selected ? storedAccount(local, selected) : undefined
+  const parsed = raw && readPreferences(raw.prefs)
+  const saved = raw && parsed ? { ...raw, prefs: parsed.prefs } : undefined
+  const profiles = [...new Set([...keys.map((key) => decodeURIComponent(key.slice(ACCOUNT.length))), ...(legacy ? [legacy.profile] : [])])]
+  const base = saved ?? (legacy?.profile === selected ? legacy : blank(selected))
+  const catalog = selected && !saved ? local.get(catalogKey(selected)) as { source?: string; lists: Directory[] } | Directory[] | undefined : undefined
+  const cached = Array.isArray(catalog) ? (!base.legacySource ? catalog : undefined) : catalog?.source === base.legacySource ? catalog?.lists : undefined
+  const account = cached ? { ...base, lists: cached } : base
+  return { active: current, profiles, account, projects: knownProjects,
+    legacy: legacy && !storedAccount(local, legacy.profile) ? legacy : null, legacyProblem,
+    preferencesProblem: parsed?.invalid.length ? '部分偏好无效，受影响的自动操作已关闭。请核对「领取与会话」及「编号」后保存此账号设置。' : '',
+    archiveProblem: String(local.get(scope(selected) + 'archive-progress') ?? ''),
+    numberingProblems: (local.get(`${scope(selected)}numbering-problems`) ?? []) as Settings['numberingProblems'] }
+}
+
+export function assertLegacySource(expected: unknown, current: Account | undefined) {
+  if (expected !== current?.legacySource) throw new PluginError('0.3 配置自上次预览后已变化或不可读取。请重新打开账号设置，核对后保存。')
+}
+
+export async function saveSettings(context: Context, original: Account, draft: Account, knownProjects: string[], legacyReader: LegacyReader): Promise<Account> {
+  const profile = profileName(draft.profile)
+  return serial(context, scope(profile), async () => {
+    const local = storage(context)
+    const stored = await savedAccount(context, profile)
+    const current = stored ?? original
+    assertLegacySource(draft.legacySource, current)
+    if (draft.revision !== current.revision) throw new PluginError('此账号的设置已更新，请重新打开设置核对后保存')
+    const directory = (value: string | null | undefined, previous: string | null | undefined) => {
+      if (value == null || value === previous || knownProjects.includes(value)) return value
+      throw new PluginError('工作目录必须来自 Antumi 已使用的项目')
+    }
+    const lists = current.lists.map((list) => {
+      const edit = draft.lists.find((item) => item.id === list.id)
+      if (!edit) return list
+      const { legacyFolder, guide: _, ...metadata } = list
+      return { ...metadata, ...(legacyFolder && edit.legacyFolder === legacyFolder ? { legacyFolder } : {}),
+        path: directory(edit.path, list.path) ?? null, hidden: edit.hidden === true,
+        ...(typeof edit.guide === 'string' ? { guide: edit.guide.slice(0, MAX_GUIDE) } : {}),
+        numberField: typeof edit.numberField === 'string' ? edit.numberField.trim() : list.numberField,
+        groups: list.groups.map((group) => {
+          const match = edit.groups.find((item) => item.id === group.id)
+          if (!match) return group
+          const { path: _, ...rest } = group
+          const value = directory(match.path, group.path)
+          return value === undefined ? rest : { ...rest, path: value }
+        }) }
+    })
+    const { prefs, invalid } = readPreferences(draft.prefs)
+    if (invalid.includes('zone')) throw new PluginError('请输入有效的 IANA 时区或留空跟随系统')
+    if (invalid.length) throw new PluginError('设置包含无效的偏好值，请重新打开设置，核对后保存')
+    const agent = prefs.agent.trim().slice(0, 208)
+    if (agent && agent !== current.prefs.agent) {
+      const { error } = chooseAgent(await agentCatalog(context), agent)
+      if (error) throw new PluginError(error + '。请刷新智能体并重新选择')
+    }
+    const account: Account = { profile, ...(current.legacy ? { legacy: true } : {}),
+      ...(current.onboarded || (draft.onboarded && current.sessionField) ? { onboarded: true } : {}),
+      revision: current.revision + 1, lists, sessionField: current.sessionField,
+      prefs: {
+        ...prefs, agent, extra: lists.filter((list) => prefs.extra.includes(list.id)).map((list) => list.id), guide: prefs.guide.slice(0, MAX_GUIDE)
+      }
+    }
+    if (draft.legacySource) {
+      const latest = await legacyPreview(local, legacyReader, context.settings.agent)
+      assertLegacySource(draft.legacySource, latest.account?.profile === profile ? latest.account : undefined)
+    }
+    local.setMany([[configKey(profile), account], [ACTIVE, profile], ...(!stored && current.legacy ? [[LEGACY_IMPORTED, profile] as const] : [])])
+    return account
+  })
+}
+
+export function mergeCatalog<T extends { id: string; missing: boolean }, U extends { id: string }>(previous: T[], live: U[], update: (item: U, old?: T) => T): T[] {
+  const incoming = new Map(live.map((item) => [item.id, item]))
+  const merged = previous.map((old) => {
+    const item = incoming.get(old.id)
+    incoming.delete(old.id)
+    return item ? update(item, old) : { ...old, missing: true }
+  })
+  return merged.concat([...incoming.values()].map((item) => update(item)))
+}
+
+type LiveList = { id: string; name: string; groups: Omit<Group, 'path' | 'missing'>[] }
+export function mergeLists(previous: Directory[], live: LiveList[]): Directory[] {
+  return mergeCatalog(previous, live, (item, old) => ({
+    path: null, hidden: false, numberField: '', ...old, id: item.id, name: item.name, missing: false,
+    groups: mergeCatalog(old?.groups ?? [], item.groups, (group, oldGroup) => ({ ...oldGroup, ...group, missing: false }))
+  }))
+}
+
+const refreshing = new Map<string, Promise<Account>>()
+export function refreshLists(context: Context, account: Account, lark: Lark, transport: Transport = regulatedLark): Promise<Account> {
+  const key = JSON.stringify([context.dataDir, account.profile, account.legacySource])
+  const existing = refreshing.get(key)
+  if (existing) return existing
+  const pending = serial(context, `${scope(account.profile)}catalog`, async () => {
+    const cache = storage(context)
+    const current = await savedAccount(context, account.profile) ?? account
+    const previous = cache.get(`${scope(account.profile)}catalog-checked`) as { at: number; revision: number } | undefined
+    if (previous && previous.revision === current.revision && Date.now() - previous.at < 2500) return current
+    const live = await taskApi(transport(context, account.profile, lark), account.profile, context.signal).catalog()
+    return serial(context, scope(account.profile), async () => {
+      const local = storage(context)
+      const saved = storedAccount(local, account.profile)
+      const current = saved ? { ...saved, prefs: readPreferences(saved.prefs).prefs } : account
+      assertLegacySource(account.legacySource, current)
+      const next = { ...current, lists: mergeLists(current.lists, live), revision: current.revision + (saved ? 1 : 0) }
+      if (saved) local.set(configKey(account.profile), { ...saved, lists: next.lists, revision: next.revision })
+      else local.set(catalogKey(account.profile), { ...(current.legacySource ? { source: current.legacySource } : {}), lists: next.lists })
+      local.set(`${scope(account.profile)}catalog-checked`, { at: Date.now(), revision: next.revision })
+      return next
+    })
+  })
+  refreshing.set(key, pending)
+  void pending.finally(() => { if (refreshing.get(key) === pending) refreshing.delete(key) }).catch(() => undefined)
+  return pending
+}
+
+export function directoryFor(lists: Directory[], at: Membership): { path: string | null; legacyFolder?: string } | null {
+  const list = lists.find(({ id }) => id === at.list)
+  if (!list || list.hidden || list.missing) return null
+  const group = at.group ? list.groups.find(({ id, missing }) => id === at.group && !missing) : undefined
+  if (at.group && !group) return null
+  if (group?.path !== undefined) return { path: group.path }
+  return list.path ? { path: list.path } : list
+}
+
+export const inProject = (project: string, mapped: { path: string | null; legacyFolder?: string } | null): boolean => {
+  if (!mapped) return false
+  if (!mapped.path) return Boolean(mapped.legacyFolder && project.split(path.sep).includes(mapped.legacyFolder))
+  const relative = path.relative(mapped.path, project)
+  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
+}

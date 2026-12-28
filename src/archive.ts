@@ -1,24 +1,105 @@
 import { PluginHostError, type PluginSchedules } from '@antumi/plugin-sdk'
+import { isLimit, regulatedLark, type Transport } from './rate.js'
+import { invalidateViews } from './reads.js'
+import { serial, storage } from './storage.js'
+import { DAY, savedAccount, scope } from './config.js'
+import { runLark, type Lark } from './lark.js'
+import { archivalInventory } from './associations.js'
+import { BudgetError, requireTime, withBudget } from './budget.js'
+import { conversationKey, type Link, work } from './work.js'
+import { archiveEnabled, periodicNumbering } from './preferences.js'
 
-const PREFIX = 'finished:'
-export const KEEP_MS = 7 * 24 * 3600_000
-export const finishedKey = (conversation: string): string => PREFIX + conversation
-
-export const schedules: PluginSchedules = {
-  // Puts away the conversations finish_todo marked, once nobody has used them for a week.
-  async archive({ host }) {
-    for (const key of await host.storage.keys(PREFIX)) {
-      const id = key.slice(PREFIX.length)
-      let conversation
-      try { ({ conversation } = await host.call('conversations.get', { id })) } catch (error) {
-        if (error instanceof PluginHostError && error.code === 'not-found') await host.storage.delete(key)
-        continue
+export function createSchedules(lark: Lark = runLark, transport: Transport = regulatedLark): PluginSchedules {
+  return {
+    async archive(original) {
+      const context = withBudget(original, 46_000)
+      const { host } = context
+      const local = storage(context)
+      const accounts = new Map<string, string[]>()
+      for (const key of local.keys(conversationKey(''))) {
+        const state = local.get(key) as { profile: string; origin?: 'page' } | undefined
+        if (state?.origin === 'page') accounts.set(state.profile, [...(accounts.get(state.profile) ?? []), key.slice(conversationKey('').length)])
       }
-      // Archived already, or taken up again: no longer ours to put away.
-      if (conversation.archived || !conversation.title.startsWith('[已完成] ')) { await host.storage.delete(key); continue }
-      if (Date.now() - Math.max(Number(await host.storage.get(key)) || 0, conversation.updatedAt) < KEEP_MS) continue
-      // Refused while it still runs something or keeps a worktree: asked again next time.
-      if ((await host.call('conversations.archive', { id })).ok) await host.storage.delete(key)
+      const entries = [...accounts]
+      const accountStart = Number(local.get('v4:archive-account-offset') ?? 0) % Math.max(1, entries.length)
+      if (entries.length > 1) local.set('v4:archive-account-offset', (accountStart + 1) % entries.length)
+      for (const [profile, ids] of entries.slice(accountStart).concat(entries.slice(0, accountStart))) {
+        if (context.signal.aborted) break
+        await serial(context, scope(profile), async () => {
+          const account = await savedAccount(context, profile)
+          if (!account || !archiveEnabled(account.prefs.archive)) return
+          const service = work(context, account, lark, transport)
+          const age = account.prefs.archive * DAY
+          const old = (at: number) => Number.isSafeInteger(at) && at > 0 && Date.now() - at >= age
+          const prefix = scope(profile) + 'link:'
+          const links = local.keys(prefix).map((key) => ({ guid: key.slice(prefix.length), state: local.get(key) as Link }))
+          const pendingIds = new Set(['bind:', 'pending:', 'start:', 'bind-write:', 'release:'].flatMap((suffix) =>
+            local.keys(scope(profile) + suffix).flatMap((key) => {
+              const value = local.get(key) as { id?: string } | string | undefined
+              const id = typeof value === 'string' ? value : value?.id
+              return id ? [id] : []
+            })))
+          const candidates = []
+          for (const id of ids) {
+            if (pendingIds.has(id)) continue
+            const related = links.filter(({ state }) => state.id === id)
+            if (!related.length || related.some(({ state }) => !old(state.updated))) continue
+            try {
+              const { conversation } = await host.call('conversations.get', { id })
+              if (!conversation.archived && conversation.state === 'idle' && old(conversation.updatedAt)) candidates.push(conversation)
+            } catch (error) {
+              if (error instanceof PluginHostError && error.code === 'not-found') local.delete(conversationKey(id))
+            }
+          }
+          if (!candidates.length) return
+          const auditKey = scope(profile) + 'archive-progress'
+          const inventory = await archivalInventory(context, account, service.api, service.associationIds(),
+            new Set(candidates.map(({ id }) => id)), Date.now() - age).catch((error: unknown) => {
+            const message = error instanceof BudgetError
+              ? '本轮来不及核实完整关联范围，会话已保留。若任务持续缺少可靠版本或范围过大，请在飞书人工核对关联后再决定是否在 Antumi 手动归档。'
+              : (error instanceof Error ? error.message : String(error)) + '。会话已保留；请确认相关任务、子项及清单权限。'
+            local.set(auditKey, message)
+            return null
+          })
+          if (!inventory) return
+          if (inventory.deferred) local.set(auditKey, '部分会话的关联详情超出本轮时限，已保留并轮转到下次核验。若持续出现，可在 Antumi 手动核对并归档相应会话。')
+          else local.delete(auditKey)
+          for (const conversation of candidates) {
+            const tasks = inventory.tasks.get(conversation.id)
+            if (!tasks?.some((task) => task.exact && service.owner(task) === conversation.id) ||
+                tasks.some((task) => task.completedAt === null || !old(task.completedAt))) continue
+            try {
+              requireTime(context, 1500)
+              const { conversation: current } = await host.call('conversations.get', { id: conversation.id })
+              if (current.id !== conversation.id || current.archived || current.state !== 'idle' || current.updatedAt !== conversation.updatedAt ||
+                current.lastTurn !== conversation.lastTurn || !old(current.updatedAt)) continue
+              await host.call('conversations.archive', { id: current.id })
+            } catch { /* 核实失败或宿主拒绝时保留会话。 */ }
+          }
+        })
+      }
+    },
+    async numbering(context) {
+      const local = storage(context)
+      for (const key of await local.keys('v4:account:')) {
+        const profile = decodeURIComponent(key.slice('v4:account:'.length))
+        await serial(context, scope(profile), async () => {
+          const account = await savedAccount(context, profile)
+          if (!account || account.prefs.numbering !== true || !periodicNumbering(account.prefs.interval)) return
+          const lastKey = `${scope(profile)}last-numbering`
+          if (Date.now() - Number(await local.get(lastKey) ?? 0) < account.prefs.interval * 60_000) return
+          await local.set(lastKey, Date.now())
+          const errorKey = `${scope(profile)}numbering-problems`
+          try {
+            const result = await work(context, account, lark, transport).backfill()
+            if (result.written) invalidateViews(context, profile)
+            local.set(errorKey, result.errors)
+          } catch (error) {
+            local.set(errorKey, [{ task: '', reason: error instanceof Error ? error.message : String(error) }])
+            if (isLimit(error) && error.retryAt) local.set(lastKey, Math.max(0, error.retryAt - account.prefs.interval * 60_000))
+          }
+        })
+      }
     }
   }
 }

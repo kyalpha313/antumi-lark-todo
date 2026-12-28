@@ -1,129 +1,195 @@
 import { PluginError } from '@antumi/plugin-sdk'
-import type { Config, Json, Lark } from './lark.js'
+import { BudgetError } from './budget.js'
+import type { Json, Lark } from './lark.js'
+import type { Membership } from './row.js'
 
-export type Stage = '进行中' | '待验收' | '已完成' | '放弃'
-export const INBOX = '其他任务'
-
-const GUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/
-
-function guidOf(task: string): string {
-  const match = GUID.exec(task)
-  if (!match) throw new PluginError('task 要写任务链接或 GUID')
-  return match[0]
+const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+export function guidOf(task: string): string {
+  let id = task
+  if (!GUID.test(task)) {
+    try { id = new URL(task).searchParams.get('guid') ?? '' } catch { /* 校验 GUID */ }
+  }
+  if (!GUID.test(id)) throw new PluginError('task 要写任务链接或 GUID')
+  return id.toLowerCase()
 }
 
-// The field holds "conversation title｜conversation id".
-export const holder = (session: string | null): string | null => session ? session.slice(session.lastIndexOf('｜') + 1).trim() : null
+const items = (value: unknown): Json[] => Array.isArray(value) ? value : []
+const idOf = (value: unknown): string => typeof value === 'string' ? value : ''
+const json = JSON.stringify
+const finished = (task: Json): number => {
+  const value = task.completed_at
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return 0
+  const at = Number(value)
+  return at > 0 && Number.isSafeInteger(at) && Number.isFinite(new Date(at).valueOf()) ? at : 0
+}
+const completionKnown = (task: Json) => task.completed_at === 0 || task.completed_at === '0' || finished(task) > 0
+const maybeGuid = (value: unknown): string | null => typeof value === 'string' && GUID.test(value) ? value.toLowerCase() : null
 
-// The innermost folder of a project's path that has a list: a conversation opened in a subfolder still finds it.
-export function folderOf(project: string, config: Config): string | null {
-  const known = new Set(Object.values(config.lists).map((list) => list.folder))
-  return project.split('/').filter(Boolean).reverse().find((part) => known.has(part)) ?? null
+export function holder(session: string | null): string | null {
+  if (!session) return null
+  const id = session.slice(session.lastIndexOf('｜') + 1).trim()
+  return id || null
 }
 
-function dueText(due: Json | undefined): string | null {
+export function dateText(at: number, zone: string, dateOnly = false): string {
+  if (!Number.isFinite(new Date(at).valueOf())) return ''
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    ...(zone ? { timeZone: zone } : {}), year: 'numeric', month: '2-digit', day: '2-digit',
+    ...(dateOnly ? {} : { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+  }).formatToParts(at)
+  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? ''
+  return `${part('year')}-${part('month')}-${part('day')}${dateOnly ? '' : ` ${part('hour')}:${part('minute')}`}`
+}
+
+export function dueText(due: Json | undefined, zone: string): string | null {
   const at = Number(due?.timestamp ?? 0)
   if (!at) return null
-  const text = new Date(at + 8 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
-  return due?.is_all_day ? text.slice(0, 10) : text
+  return dateText(at, zone, due?.is_all_day === true) || null
 }
 
-// When a task was completed, 0 while it is open.
-const finished = (task: Json): number => Number(task.completed_at ?? 0) || 0
-
-// Every call is a lark-cli process: a few at a time.
-async function each<T>(items: readonly T[], act: (item: T) => Promise<void>): Promise<void> {
-  const waiting = [...items]
-  await Promise.all(Array.from({ length: 8 }, async () => {
-    for (let item = waiting.shift(); item !== undefined; item = waiting.shift()) await act(item)
-  }))
-}
-
-export function todos(run: Lark, config: Config, signal: AbortSignal) {
-  const lark = (...args: string[]) => run([...args, '--profile', config.profile, '--as', 'user'], signal)
-  const setSession = (guid: string, text: string) => lark('task', 'tasks', 'patch', '--params', JSON.stringify({ task_guid: guid }), '--data',
-    JSON.stringify({ task: { custom_fields: [{ guid: config.session_field, text_value: text }] }, update_fields: ['custom_fields'] }))
-
-  const view = async (guid: string) => {
-    const { task } = await lark('task', 'tasks', 'get', '--params', JSON.stringify({ task_guid: guid }))
-    const where = ((task.tasklists ?? []) as Json[]).flatMap((at) => Object.entries(config.lists)
-      .filter(([, list]) => list.guid === at.tasklist_guid)
-      .map(([name, list]) => ({ list: name, group: Object.entries(list.sections).find(([, id]) => id === at.section_guid)?.[0] ?? null, folder: list.folder })))
-    const session = ((task.custom_fields ?? []) as Json[]).find((field) => field.guid === config.session_field)?.text_value
-    return {
-      guid, title: String(task.summary ?? ''), where, session: session ? String(session) : null, due: dueText(task.due),
-      done: finished(task) > 0, completedAt: finished(task) || null, url: task.url as string | undefined,
-      description: String(task.description ?? '').replaceAll('\\n', '\n')
+export async function limited<T, R>(values: readonly T[], action: (value: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = []
+  let next = 0
+  let stopped = false
+  let failure: unknown
+  await Promise.all(Array.from({ length: Math.min(4, values.length) }, async () => {
+    while (!stopped && next < values.length) {
+      const index = next++
+      try { results[index] = await action(values[index]!) } catch (error) {
+        if (!stopped) { stopped = true; failure = error }
+      }
     }
-  }
-  const brief = async (guid: string) => { const { description: _, ...rest } = await view(guid); return rest }
+  }))
+  if (stopped) throw failure
+  return results
+}
 
-  const collect = async (lists: Config['lists'][string][], completed: boolean, since = 0) => {
-    const found = new Set<string>()
-    await each(lists, async (list) => {
-      let token: string | undefined
-      do {
-        const page = await lark('task', 'tasklists', 'tasks', '--params', JSON.stringify({ tasklist_guid: list.guid, completed, page_size: 100, ...(token ? { page_token: token } : {}) }))
-        for (const item of (page.items ?? []) as Json[]) if (!completed || finished(item) >= since) found.add(String(item.guid))
-        token = page.has_more && page.page_token !== token ? String(page.page_token) : undefined
-      } while (token)
-    })
-    const tasks: Awaited<ReturnType<typeof brief>>[] = []
-    await each([...found], async (guid) => { tasks.push(await brief(guid)) })
-    return tasks
+function normalize(task: Json, guid: string, detail: boolean, fallback: Membership[] = [], fallbackGroupsKnown = Object.hasOwn(task, 'section_guid')) {
+  const assignees = items(task.members).filter(({ role }) => role === 'assignee').map(({ id }) => idOf(id)).filter(Boolean).sort()
+  const children = typeof task.subtask_count === 'number' ? task.subtask_count : NaN
+  return {
+    guid, version: /^(?:[1-9]\d*)$/.test(String(task.updated_at ?? '')) ? String(task.updated_at) : null, exact: detail, detail: detail || (Array.isArray(task.tasklists) && Array.isArray(task.custom_fields)), membershipsKnown: Array.isArray(task.tasklists), assigneesKnown: Array.isArray(task.members), groupKnown: detail || Array.isArray(task.tasklists) || fallbackGroupsKnown,
+    hasFields: detail || Array.isArray(task.custom_fields), fieldsReported: Array.isArray(task.custom_fields), completionKnown: completionKnown(task), title: String(task.summary ?? ('任务 ' + guid)), due: task.due as Json | undefined, completedAt: finished(task) || null,
+    url: typeof task.url === 'string' ? task.url : null, parent: maybeGuid(task.parent_task_guid ?? task.ancestor_guid),
+    children: Number.isInteger(children) && children >= 0 ? children : null,
+    where: Array.isArray(task.tasklists) ? items(task.tasklists).flatMap((at): Membership[] => at.tasklist_guid ? [{ list: String(at.tasklist_guid), group: idOf(at.section_guid) || null }] : []) : fallback,
+    assignees, description: String(task.description ?? '').replaceAll('\\n', '\n'), fields: items(task.custom_fields)
   }
+}
+export type Task = ReturnType<typeof normalize>
+export const attribute = (task: Task, field: string): Json | undefined => task.fields.find(({ guid }) => field && guid === field)
+export const sessionOf = (task: Task, field: string): string | null => idOf(attribute(task, field)?.text_value) || null
+
+export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
+  const lark = (...args: string[]) => {
+    if (signal.reason?.name === 'TimeoutError') throw new BudgetError(true)
+    signal.throwIfAborted()
+    return run([...args, '--profile', profile, '--as', 'user'], signal)
+  }
+  const pages = async (request: (params: Json) => Promise<Json>, before?: () => void) => {
+    const result: Json[] = []
+    const seen = new Set<string>()
+    let token: string | undefined
+    do {
+      before?.()
+      const page = await request({ page_size: 50, ...(token ? { page_token: token } : {}) })
+      if (before && (!Array.isArray(page.items) || typeof page.has_more !== 'boolean')) throw new PluginError('飞书未提供可核实的分页范围')
+      if (!Array.isArray(page.items) && (!Object.hasOwn(page, 'has_more') || page.items != null)) throw new PluginError('飞书返回的分页数据不完整，请重试')
+      result.push(...items(page.items))
+      if (!page.has_more) return result
+      token = idOf(page.page_token)
+      if (!token || seen.has(token)) throw new PluginError('飞书分页未完成，请重试')
+      seen.add(token)
+    } while (token)
+    return result
+  }
+  const get = async (guid: string): Promise<Task> => {
+    const { task } = await lark('task', 'tasks', 'get', '--params', json({ task_guid: guid }))
+    if (!task || (task.guid && maybeGuid(task.guid) !== guid)) throw new PluginError('飞书未返回指定任务')
+    return normalize(task, guid, true)
+  }
+  const patch = (guid: string, task: Json) => lark('task', 'tasks', 'patch', '--params', json({ task_guid: guid }), '--data',
+    json({ task, update_fields: Object.keys(task) }))
+  const listed = (list: string, completed: boolean, before?: () => void) => pages((params) =>
+    lark('task', 'tasklists', 'tasks', '--params', json({ ...params, tasklist_guid: list, completed })), before)
+  const listCatalog = (before?: () => void) => pages((params) => lark('task', 'tasklists', 'list', '--params', json(params)), before)
+  const childPages = (guid: string, before?: () => void) => pages((params) =>
+    lark('task', 'subtasks', 'list', '--params', json({ ...params, task_guid: guid })), before)
+  const inventoryRows = (rows: Json[], parent?: string) => rows.map((raw) => {
+    const guid = maybeGuid(raw.guid)
+    if (!guid || (parent && raw.parent_task_guid != null && maybeGuid(raw.parent_task_guid) !== parent))
+      throw new PluginError('飞书返回了无法核实的任务或父子归属')
+    return normalize(parent ? { ...raw, parent_task_guid: parent } : raw, guid, false)
+  })
 
   return {
-    get: (task: string) => brief(guidOf(task)),
-    async recent(since: number) {
-      return (await collect(Object.values(config.lists), true, since)).sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))
+    get, patch,
+    async listIds(before: () => void) {
+      const rows = await listCatalog(before)
+      const ids = rows.map(({ guid }) => idOf(guid))
+      if (ids.some((id) => !id) || ids.length !== new Set(ids).size) throw new PluginError('飞书返回的清单范围不完整')
+      return ids
     },
-    async list(project: string | null) {
-      const folder = project === null ? null : folderOf(project, config)
-      const lists = Object.entries(config.lists).filter(([name, list]) => project === null || name === INBOX || (folder !== null && list.folder === folder))
-      const tasks = await collect(lists.map(([, list]) => list), false)
-      tasks.sort((a, b) => (a.due ?? '9').localeCompare(b.due ?? '9') || a.title.localeCompare(b.title))
-      return { ...(project !== null && folder === null ? { note: `这个项目没有对应的清单，只列「${INBOX}」` } : {}), tasks }
+    async inventoryList(list: string, completed: boolean, before: () => void) {
+      return inventoryRows(await listed(list, completed, before))
     },
-    async read(task: string) {
-      const guid = guidOf(task)
-      const [found, comments] = await Promise.all([view(guid),
-        lark('api', 'GET', '/open-apis/task/v2/comments', '--params', JSON.stringify({ resource_type: 'task', resource_id: guid, page_size: 100 }))])
-      return { ...found, comments: ((comments.items ?? []) as Json[]).map((each) => each.content) }
+    async inventoryChildren(parent: string, before: () => void) {
+      return inventoryRows(await childPages(parent, before), parent)
     },
-    // What can be repeated is written first and the comment last. Returns the name the conversation should have.
-    async stage(task: string, conversation: string, to: Stage, text: string) {
-      const guid = guidOf(task)
-      const now = await view(guid)
-      const held = holder(now.session)
-      if (held && held !== conversation) throw new PluginError(`已被别的会话领取：${now.session}`)
-      if (!held && to !== '进行中') throw new PluginError('这个会话还没有领取这条任务，先领取')
-      const name = to === '放弃' ? now.title : `[${to}] ${now.title}`
-      if (now.done) {
-        if (to === '已完成') return name // Asked again because the conversation could not be renamed.
-        throw new PluginError('这条任务已经完成')
+    async catalog() {
+      const lists = await listCatalog()
+      return limited(lists, async (list) => {
+        const id = idOf(list.guid)
+        if (!id || typeof list.name !== 'string') throw new PluginError('飞书返回了缺少 ID 或名称的清单')
+        const groups = await pages((params) => lark('task', 'sections', 'list', '--params', json({ ...params, resource_type: 'tasklist', resource_id: id })))
+        return { id, name: list.name as string, groups: groups.map((group) => {
+          if (!idOf(group.guid) || typeof group.name !== 'string') throw new PluginError('飞书返回了缺少 ID 或名称的分组')
+          return { id: String(group.guid), name: group.name as string, default: group.is_default === true }
+        }) }
+      })
+    },
+    async tasks(lists: string[], completed: boolean, since = 0) {
+      const feeds = await limited(lists, async (list) => ({ list, rows: await listed(list, completed) }))
+      const unique = new Map<string, { raw: Json; where: Membership[]; groupsKnown: boolean }>()
+      for (const { list, rows } of feeds) for (const raw of rows) {
+        const guid = maybeGuid(raw.guid)
+        if (!guid) throw new PluginError('飞书任务列表缺少任务 GUID')
+        if (completed && finished(raw) && finished(raw) < since) continue
+        const previous = unique.get(guid)
+        unique.set(guid, { raw: { ...previous?.raw, ...raw }, groupsKnown: (previous?.groupsKnown ?? true) && Object.hasOwn(raw, 'section_guid'), where: [...(previous?.where ?? []), { list, group: idOf(raw.section_guid) || null }] })
       }
-      if (!now.where.length) throw new PluginError('这条任务不在配置的清单里，先移到对应的清单')
-      await setSession(guid, to === '放弃' ? '' : `${name}｜${conversation}`)
-      if (to === '已完成') await lark('task', '+complete', '--task-id', guid)
-      if (text) await lark('task', '+comment', '--task-id', guid, '--content', text)
-      return name
+      const missing = [...unique].filter(([, { raw }]) => typeof raw.summary !== 'string' || (completed && !finished(raw))).slice(0, 6)
+      const details = new Map(await limited(missing, async ([guid]) => [guid, await get(guid)] as const))
+      const tasks = [...unique].map(([guid, { raw, where, groupsKnown }]) => details.get(guid) ?? normalize(raw, guid, false, where, groupsKnown))
+      return tasks.filter((task) => completed ? (task.completedAt ?? 0) >= since && task.completedAt !== null : !task.completedAt)
     },
-    async comment(task: string, text: string) {
-      await lark('task', '+comment', '--task-id', guidOf(task), '--content', text)
-    },
-    async move(task: string, to: string, group: string | null) {
-      const guid = guidOf(task)
-      const list = Object.hasOwn(config.lists, to) ? config.lists[to] : undefined
-      if (!list) throw new PluginError(`清单可选：${Object.keys(config.lists).join('、')}`)
-      const section = group === null ? null : Object.hasOwn(list.sections, group) ? list.sections[group] : undefined
-      if (section === undefined) throw new PluginError(`「${to}」的分组可选：${Object.keys(list.sections).join('、') || '无'}`)
-      await lark('task', '+tasklist-task-add', '--tasklist-id', list.guid, '--task-id', guid, ...(section ? ['--section-guid', section] : []))
-      for (const at of (await view(guid)).where) {
-        const old = config.lists[at.list]
-        if (old && at.list !== to) await lark('api', 'POST', `/open-apis/task/v2/tasks/${guid}/remove_tasklist`, '--data', JSON.stringify({ tasklist_guid: old.guid }))
+    async children(guid: string) {
+      const rows = await childPages(guid)
+      const unique = new Map<string, Json>()
+      for (const raw of rows) {
+        const id = maybeGuid(raw.guid)
+        if (!id) throw new PluginError('飞书未返回全部子任务的 GUID')
+        unique.set(id, raw)
       }
-      return brief(guid)
-    }
+      const missing = [...unique].filter(([, raw]) => typeof raw.summary !== 'string').slice(0, 6)
+      const details = new Map(await limited(missing, async ([id]) => [id, await get(id)] as const))
+      return [...unique].map(([id, raw]) => details.get(id) ?? normalize({ parent_task_guid: guid, ...raw }, id, false))
+    },
+    comments: (guid: string) => pages((params) => lark('api', 'GET', '/open-apis/task/v2/comments', '--params',
+      json({ ...params, resource_type: 'task', resource_id: guid }))),
+    comment: (guid: string, text: string) => lark('task', '+comment', '--task-id', guid, '--content', text),
+    add: (guid: string, at: Membership) => lark('task', '+tasklist-task-add', '--tasklist-id', at.list, '--task-id', guid, ...(at.group ? ['--section-guid', at.group] : [])),
+    remove: (guid: string, list: string) => lark('api', 'POST', `/open-apis/task/v2/tasks/${guid}/remove_tasklist`, '--data', json({ tasklist_guid: list })),
+    complete: (guid: string) => lark('task', '+complete', '--task-id', guid),
+    async field(guid: string) {
+      const { custom_field } = await lark('task', 'custom_fields', 'get', '--params', json({ custom_field_guid: guid }))
+      if (!custom_field || custom_field.guid !== guid) throw new PluginError('无法核实飞书字段')
+      return custom_field as Json
+    },
+    listFields: (list: string) => pages((params) => lark('task', 'custom_fields', 'list', '--params', json({ ...params, resource_type: 'tasklist', resource_id: list }))),
+    addField: (field: string, list: string) => lark('task', 'custom_fields', 'add', '--params', json({ custom_field_guid: field }), '--data',
+      json({ resource_type: 'tasklist', resource_id: list })),
+    createField: (list: string, name: string, type: 'text' | 'number') => lark('task', 'custom_fields', 'create', '--data',
+      json({ name, type, resource_type: 'tasklist', resource_id: list }))
   }
 }
