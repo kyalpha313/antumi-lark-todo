@@ -47,13 +47,45 @@ export function retainLimit<T>(fallback: T): (error: unknown) => T {
   return (error) => { if (isLimit(error) || error instanceof BudgetError || (error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name))) throw error; return fallback }
 }
 
-export type Transport = (context: Context, profile: string, run: Lark) => Lark
+export type Transport = (context: Context, profile: string, run: Lark, options?: TransportOptions) => Lark
+export type OperationGuard = (signal?: AbortSignal) => Promise<void>
+
+export class OperationGuardError extends PluginError {
+  constructor(error: unknown, public readonly notDispatched: boolean) {
+    const reason = error instanceof Error ? error.message : String(error)
+    super(notDispatched ? reason : '飞书写入结果待核实。' + reason)
+  }
+}
+
 export type RateClock = { now(): number; pause(ms: number, signal: AbortSignal): Promise<void>; jitter(): number; spacing: number; duration: number }
+type TransportOptions = { clock?: RateClock | undefined; beforeDispatch?: OperationGuard }
 const wall: RateClock = { now: Date.now, pause: (ms, signal) => setTimeout(ms, undefined, { signal }), jitter: Math.random, spacing: 320, duration: 50_000 }
 const readCall = ([command, resource, method]: string[]) => command === 'api' ? resource === 'GET' :
   command === 'task' && (method === 'get' || method === 'list' || method === 'tasks')
 
-export function regulatedLark(context: Context, profile: string, run: Lark, clock = wall): Lark {
+export function guardedLark(context: Context, profile: string, run: Lark, transport: Transport, check?: OperationGuard): Lark {
+  if (!check) return transport(context, profile, run)
+  const checked = new WeakSet<AbortSignal>()
+  const beforeDispatch = async (signal?: AbortSignal) => {
+    await check(signal)
+    if (signal) checked.add(signal)
+  }
+  const regulated = transport(context, profile, async (args, signal) => {
+    // Injected transports may call the raw transport without the rate limiter's hook.
+    if (!checked.delete(signal)) {
+      await beforeDispatch(signal)
+      checked.delete(signal)
+    }
+    return run(args, signal)
+  }, { beforeDispatch })
+  return async (args, signal) => {
+    const result = await regulated(args, signal)
+    try { await check(signal) } catch (error) { throw new OperationGuardError(error, readCall(args)) }
+    return result
+  }
+}
+
+export function regulatedLark(context: Context, profile: string, run: Lark, { clock = wall, beforeDispatch }: TransportOptions = {}): Lark {
   const local = storage(context)
   const namespace = `v4:rate:${encodeURIComponent(profile)}`
   const duration = Math.max(1, Math.min(clock.duration, deadlineOf(context) - Date.now()))
@@ -82,6 +114,11 @@ export function regulatedLark(context: Context, profile: string, run: Lark, cloc
           }
           if (due > clock.now()) await clock.pause(due - clock.now(), signal)
           signal.throwIfAborted()
+          // Check after lock and cooldown, before setting the dispatch timestamp.
+          if (beforeDispatch) {
+            await beforeDispatch(signal)
+            signal.throwIfAborted()
+          }
           local.set(namespace, { next: clock.now() + clock.spacing, ...(retryAt > clock.now() ? { retryAt, message: gate?.message ?? '' } : {}) })
           dispatched = true
           try { return await run(args, signal) } catch (error) {
@@ -100,7 +137,7 @@ export function regulatedLark(context: Context, profile: string, run: Lark, cloc
         throw new PluginError('飞书读取未能完成，请重试')
       })
     } catch (error) {
-      if ((budget.aborted || Date.now() >= deadlineOf(context) || context.signal.reason?.name === 'TimeoutError') && !(error instanceof LimitError)) {
+      if ((budget.aborted || Date.now() >= deadlineOf(context) || context.signal.reason?.name === 'TimeoutError') && !(error instanceof LimitError || error instanceof OperationGuardError)) {
         const gate = local.get(namespace) as { retryAt?: number; message?: string } | undefined
         if (gate?.retryAt && gate.retryAt > clock.now()) throw new LimitError(gate.message ?? '飞书请求正在冷却', undefined, gate.retryAt, !dispatched)
         throw new BudgetError(!dispatched)

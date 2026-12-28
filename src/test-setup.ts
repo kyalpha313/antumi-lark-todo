@@ -10,6 +10,7 @@ import { createSchedules } from './archive.js'
 import { blank, type LegacyReader } from './config.js'
 import type { Json, Lark, Legacy } from './lark.js'
 import { createPages } from './pages.js'
+import type { ProfileReader } from './profiles.js'
 import type { Account, Claimed, ClaimPreview, Membership } from './row.js'
 import { createTools } from './tools.js'
 
@@ -55,13 +56,24 @@ afterEach(() => {
   dirs.clear()
 })
 
-export function setup(options: { pageSize?: number; wall?: boolean; first?: Account | null; legacy?: Legacy; legacyReader?: LegacyReader; task?: Partial<TestTask>; chats?: string[]; projects?: string[]; settingsAgent?: Account['prefs']['agent']; agentList?: PluginHostResult<'agents.list'>; listing?: 'partial' | 'section' | 'complete' | 'empty-fields' | 'null-fields' | 'no-children' } = {}) {
+export function setup(options: { profileReader?: ProfileReader; pageSize?: number; wall?: boolean; first?: Account | null; legacy?: Legacy; legacyReader?: LegacyReader; task?: Partial<TestTask>; chats?: string[]; projects?: string[]; agentList?: PluginHostResult<'agents.list'>; listing?: 'partial' | 'section' | 'complete' | 'empty-fields' | 'null-fields' | 'no-children' } = {}) {
   const dataDir = mkdtempSync(fileURLToPath(new URL('../node_modules/.todo-test-', import.meta.url)))
   dirs.add(dataDir)
   const local = storage({ dataDir })
   let time = Date.now()
   const clock = { now: () => time, pause: async (ms: number, signal: AbortSignal) => { signal.throwIfAborted(); time += ms }, jitter: () => 0, spacing: 320, duration: 50_000 }
-  const transport: Transport = (context, profile, run) => regulatedLark(context, profile, run, options.wall ? undefined : clock)
+  const reply = {
+    after: async (_args: string[], _result: Json): Promise<void> => {},
+    afterCreate: () => {}
+  }
+  const transport: Transport = (context, profile, run, optionsForTransport) => {
+    const limited = regulatedLark(context, profile, run, { ...optionsForTransport, clock: options.wall ? undefined : clock })
+    return async (args, signal) => {
+      const result = await limited(args, signal)
+      await reply.after(args, result)
+      return result
+    }
+  }
   const original = options.first === undefined ? account() : options.first
   const agentList = options.agentList ?? { agents: [{ kind: 'codex', label: 'Codex', ready: true, disabled: false }, { kind: 'claude', label: 'Claude Code', ready: true, disabled: false }], saved: [], teams: [] }
   const chats = new Map((options.chats ?? ['c1', 'c2']).map((id) => [id, { id, title: `会话 ${id}`, archived: false, agent: 'codex', profileName: null as string | null, projects: options.projects ?? ['/work/a'],
@@ -82,7 +94,7 @@ export function setup(options: { pageSize?: number; wall?: boolean; first?: Acco
   const reject = { sections: '', create: false, createError: '', titleAfterCreate: '', agents: false, renameUncertain: false, createUncertain: false, createNotSent: false, patch: false, commentUncertain: false, otherClaim: false, badPagination: false, remove: false, rename: false, send: false, sendUncertain: false, activityDuringRead: '' }
   const limits: { cmd: string; profile?: string; remaining: number; error: unknown; afterWrite?: boolean }[] = []
   const detailFieldsOmitted = new Set<string>()
-  const inspect = { beforeGet: (_guid: string) => {}, detail: (row: Json) => row }
+  const inspect = { beforeGet: (_guid: string) => {}, detail: (row: Json) => row, summary: (row: Json, _list: string) => row, childSummary: (row: Json) => row }
   const timeline: { cmd: string; profile: string; at: number }[] = []
   const lark: Lark = async (args) => {
     const flag = (key: string) => args.includes(key) ? args[args.indexOf(key) + 1] ?? '' : ''
@@ -95,7 +107,7 @@ export function setup(options: { pageSize?: number; wall?: boolean; first?: Acco
     const tasks = fixture(profile)
     const guid = params.task_guid || params.resource_id || flag('--task-id') || args[2]?.split('/').at(-2) || ''
     calls.push({ cmd, params, data, profile, args })
-    timeline.push({ cmd, profile, at: time })
+    timeline.push({ cmd, profile, at: options.wall ? Date.now() : time })
     const limit = limits.find((entry) => entry.cmd === cmd && (!entry.profile || entry.profile === profile) && entry.remaining > 0)
     if (limit) { limit.remaining--; if (!limit.afterWrite) throw limit.error }
     const task = tasks.get(guid)
@@ -132,8 +144,8 @@ export function setup(options: { pageSize?: number; wall?: boolean; first?: Acco
         return page(list.find((list) => list.guid === params.resource_id)?.groups ?? [])
       }
       case 'task tasklists tasks': return page([...tasks].filter(([, value]) => value.where.some((at) => at.list === params.tasklist_guid) &&
-        Boolean(value.completedAt) === params.completed), ([guid, task]) => listRow(guid, task))
-      case 'task subtasks list': return page([...tasks].filter(([, value]) => value.parent === guid), ([guid, value]) => listRow(guid, value))
+        Boolean(value.completedAt) === params.completed), ([guid, task]) => inspect.summary(listRow(guid, task), params.tasklist_guid))
+      case 'task subtasks list': return page([...tasks].filter(([, value]) => value.parent === guid), ([guid, value]) => inspect.childSummary(listRow(guid, value)))
       case 'task custom_fields list': return page(fields.get(params.resource_id) ?? [])
       case 'task custom_fields get': return { custom_field: [...fields.values()].flat().find((field) => field.guid === params.custom_field_guid) }
       case 'task custom_fields create': {
@@ -185,8 +197,8 @@ export function setup(options: { pageSize?: number; wall?: boolean; first?: Acco
   let created = 0
   const archived: string[] = []
   const legacyReader = options.legacyReader ?? (async () => options.legacy ?? null)
-  const plugin = testPlugin({ manifest, dataDir, settings: options.settingsAgent ? { agent: options.settingsAgent } : {}, tools: createTools(lark, legacyReader, transport),
-    pages: createPages(lark, legacyReader, transport), schedules: createSchedules(lark, transport), answers: {
+  const plugin = testPlugin({ manifest, dataDir, tools: createTools(lark, legacyReader, transport, options.profileReader),
+    pages: createPages(lark, legacyReader, transport, options.profileReader), schedules: createSchedules(lark, transport, options.profileReader), answers: {
       'agents.list': () => {
         if (reject.agents) throw new PluginHostError('access-denied', 'agents:read 不可用')
         return agentList
@@ -208,6 +220,7 @@ export function setup(options: { pageSize?: number; wall?: boolean; first?: Acco
         const saved = agentList.saved.find(({ id }) => id === profileId)
         chats.set(id, { id, title: reject.titleAfterCreate || title || '', projects, agent: saved?.agent ?? agent ?? 'codex', profileName: saved?.name ?? null, taskId: null, routineId: null,
           state: 'idle', createdAt: Date.now(), updatedAt: 1, pinned: false, archived: false, source: null, lastTurn: null })
+        reply.afterCreate()
         if (reject.createUncertain) throw new Error('未收到创建响应')
         return { ok: true as const, conversation: chats.get(id)! }
       },
@@ -236,5 +249,5 @@ export function setup(options: { pageSize?: number; wall?: boolean; first?: Acco
   }
   const preview = (args: Json = {}) => page<ClaimPreview>('preview', { task: T, ...args })
   const claim = (plan: ClaimPreview, args: Json = {}) => page<Claimed>('claim', { task: T, token: plan.token, source: plan.source, target: plan.target, confirm: true, ...args })
-  return { fixture, catalog, local, dataDir, chats, lark, calls, limits, agentList, timeline, detailFieldsOmitted, inspect, advance: (ms: number) => { time += ms }, plugin, reject, page, call, preview, claim, fields, archived }
+  return { fixture, catalog, local, dataDir, chats, lark, calls, limits, agentList, timeline, detailFieldsOmitted, inspect, reply, advance: (ms: number) => { time += ms }, plugin, reject, page, call, preview, claim, fields, archived }
 }

@@ -18,7 +18,7 @@ describe('飞书读取节流与恢复', () => {
   it('持续限流全批停止，已有成功列表保留并标明冷却，可在后续重试恢复', async () => {
     const made = setup({ listing: 'complete' })
     const old = await made.page<Board>('list', active)
-    const cacheKey = 'v4:profile:fixture:view:open'
+    const cacheKey = 'v4:profile:fixture:read-board:open'
     made.local.set(cacheKey, { ...(made.local.get(cacheKey) as object), at: 0 })
     const count = made.calls.length
     made.limits.push({ cmd: 'task tasklists tasks', remaining: 100, error: new Error(raw) })
@@ -27,23 +27,23 @@ describe('飞书读取节流与恢复', () => {
     expect(failed).toMatchObject({ rows: old.rows.map(({ claimOwner: _, ...row }) => row), stale: { message: expect.stringContaining(raw), retryAt: expect.any(Number) } })
     made.limits.length = 0
     const recovered = await made.page<Board>('list', active)
-    expect(recovered.rows).toEqual(old.rows)
+    expect(recovered.rows).toMatchObject(old.rows.map(({ observed: _, ...row }) => row))
     expect(recovered.stale).toBeUndefined()
     expect(made.timeline[count + 3]!.at).toBeGreaterThanOrEqual(failed.stale!.retryAt!)
   })
 
-  it('并发同视图合并、短时刷新复用，完整列表和可用的部分列表没有逐条详情请求', async () => {
+  it('并发同视图合并、短时刷新复用，缺失会话和分组时按需核实', async () => {
     const made = setup({ listing: 'partial' })
     for (let i = 0; i < 12; i++) made.fixture().set(`11111111-2222-4333-8444-${String(i).padStart(12, '0')}`, makeTask())
     const boards = await Promise.all(Array.from({ length: 4 }, () => made.page<Board>('list', active)))
     expect(boards.map(({ rows }) => rows.length)).toEqual([13, 13, 13, 13])
     expect(made.calls.filter(({ cmd }) => cmd === 'task tasklists tasks')).toHaveLength(4)
-    expect(made.calls.filter(({ cmd }) => cmd === 'task tasks get')).toHaveLength(0)
-    expect(boards[0]?.rows.find(({ guid }) => guid === T)).toMatchObject({ verified: false })
+    expect(made.calls.filter(({ cmd }) => cmd === 'task tasks get')).toHaveLength(13)
+    expect(boards[0]?.rows.find(({ guid }) => guid === T)).toMatchObject({ verified: true })
     await made.page('list', active)
-    expect(made.calls).toHaveLength(4)
+    expect(made.calls).toHaveLength(17)
     await made.page('detail', { ...active, task: T })
-    expect(made.calls.filter(({ cmd }) => cmd === 'task tasks get')).toHaveLength(1)
+    expect(made.calls.filter(({ cmd }) => cmd === 'task tasks get')).toHaveLength(14)
     const before = made.calls.length
     await made.claim(await made.preview())
     expect(made.calls.slice(before).filter(({ cmd }) => cmd === 'task tasks get').length).toBeGreaterThanOrEqual(4)
@@ -106,12 +106,12 @@ it('冷却等待可中止，取消后不会继续发送排队的读取', async (
   const { signal } = controller
   const adapter = { dataDir: made.dataDir, signal } as Parameters<typeof regulatedLark>[0]
   let calls = 0
-  const gated = regulatedLark(adapter, 'cancel-test', async () => { calls++; throw new Error(raw) }, {
+  const gated = regulatedLark(adapter, 'cancel-test', async () => { calls++; throw new Error(raw) }, { clock: {
     now: Date.now, jitter: () => 0, spacing: 320, duration: 43_000, async pause(_ms, waitSignal) {
       controller.abort()
       waitSignal.throwIfAborted()
     }
-  })
+  } })
   await expect(gated(['task', 'tasks', 'get'], signal)).rejects.toMatchObject({ name: 'AbortError' })
   expect(calls).toBe(1)
 })
@@ -135,20 +135,20 @@ describe('验收回归 · 预算、并发与精简列表', () => {
     expect(rateLimit('HTTP 429 Too Many Requests\nRetry-After: 20\n' + raw)?.waitMs).toBe(20_000)
   })
 
-  it('精简分页保留全部 GUID；已有分组的摘要不回查详情', async () => {
+  it('精简分页保留全部 GUID；完整摘要无需逐条回查', async () => {
     const first = account()
     first.lists[0]!.groups.push({ id: 'remote-group', name: '远端组', missing: false, path: '/remote' })
     const makeMany = (fixture: ReturnType<typeof setup>) => {
       for (let index = 0; index < 60; index++) fixture.fixture().set('77777777-2222-4333-8444-' + String(index).padStart(12, '0'), makeTask())
     }
-    const summary = setup({ first, listing: 'section' })
+    const summary = setup({ first, listing: 'complete' })
     makeMany(summary)
     expect((await summary.call('list_todos')).tasks).toHaveLength(61)
     expect(summary.calls.filter(({ cmd }) => cmd === 'task tasks get')).toHaveLength(0)
     const sparse = setup({ first })
     makeMany(sparse)
     expect((await sparse.page<Board>('list', active)).rows).toHaveLength(61)
-    expect(sparse.calls.filter(({ cmd }) => cmd === 'task tasks get')).toHaveLength(6)
+    expect(sparse.calls.filter(({ cmd }) => cmd === 'task tasks get')).toHaveLength(61)
   })
 
   it('两页的 60 条无清单子项复用同一个父项，权限失败作为错误返回', async () => {
@@ -160,7 +160,9 @@ describe('验收回归 · 预算、并发与精简列表', () => {
     expect(made.calls.filter(({ cmd, params }) => cmd === 'task tasks get' && params.task_guid === T)).toHaveLength(1)
     made.limits.push({ cmd: 'task subtasks list', remaining: 1, error: new Error('403 权限不足') })
     await expect(made.page('family', { task: T, refresh: true })).rejects.toThrow('权限不足')
-    expect(await made.page('family', { task: T, refresh: true })).toEqual(family)
+    expect(await made.page('family', { task: T, refresh: true })).toMatchObject({
+      ...family, rows: family.rows.map(({ observed: _, ...row }) => row)
+    })
   })
 
   it('旧快照按最新隐藏、分组位置和忽略范围过滤', async () => {

@@ -8,6 +8,7 @@ import { serial, storage } from './storage.js'
 import { regulatedLark, type Transport } from './rate.js'
 import { MAX_GUIDE } from './guides.js'
 import { defaults, readPreferences } from './preferences.js'
+import { accessMessage, LEGACY_SOURCE_CHANGED, WRITE_ACCESS, type WriteAccess } from './access.js'
 import type { Account, Directory, Group, Membership, Settings } from './row.js'
 
 export type Context = PluginCallFields
@@ -21,10 +22,10 @@ const catalogKey = (profile: string) => `v4:catalog:${encodeURIComponent(profile
 export const scope = (profile: string) => `v4:profile:${encodeURIComponent(profile)}:`
 export const blank = (profile: string): Account => ({ profile, sessionField: '', prefs: defaults(), lists: [], revision: 0 })
 
-export function migrate(legacy: Legacy, agent: unknown): Account {
+export function migrate(legacy: Legacy): Account {
   return {
     ...blank(legacy.profile), legacy: true, onboarded: true, sessionField: legacy.session_field,
-    prefs: { ...defaults(), agent: typeof agent === 'string' && agent.trim() ? agent.trim() : 'claude', start: true, prefix: true, notify: true, archive: 7,
+    prefs: { ...defaults(), start: true, prefix: true, notify: true, archive: 7,
       extra: Object.entries(legacy.lists).filter(([name, list]) => name === legacy.crossProjectList || list.guid === legacy.crossProjectList).map(([, list]) => list.guid) },
     lists: Object.entries(legacy.lists).map(([name, list]) => ({
       id: list.guid, name, path: list.path ?? null, ...(list.folder ? { legacyFolder: list.folder } : {}),
@@ -47,7 +48,18 @@ export const savedAccount = async (context: Context, profile: string): Promise<A
   return raw && { ...raw, prefs: readPreferences(raw.prefs).prefs }
 }
 
-async function legacyPreview(local: ReturnType<typeof storage>, reader: LegacyReader, agent: unknown) {
+export function writeAccess(context: Context, account: Account): WriteAccess | undefined {
+  const saved = storedAccount(storage(context), account.profile)
+  if (!saved && !account.revision) return account.legacySource ? WRITE_ACCESS.legacy_import_required : WRITE_ACCESS.account_not_saved
+  if (!saved || saved.revision !== account.revision || saved.profileIdentity !== account.profileIdentity || account.legacySource) return WRITE_ACCESS.settings_changed
+}
+
+export function checkSaved(context: Context, account: Account) {
+  const access = writeAccess(context, account)
+  if (access) throw new PluginError(accessMessage(access))
+}
+
+async function legacyPreview(local: ReturnType<typeof storage>, reader: LegacyReader) {
   // Previously saved candidate accounts also record legacy provenance.
   const imported = () => Boolean(local.get(LEGACY_IMPORTED)) ||
     local.keys(ACCOUNT).some((key) => (local.get(key) as Account | undefined)?.legacy === true)
@@ -56,12 +68,12 @@ async function legacyPreview(local: ReturnType<typeof storage>, reader: LegacyRe
     const old = await reader()
     if (!old || imported()) return { account: null, problem: '' }
     if (!validLegacy(old)) throw new PluginError('0.3 配置格式不对，需要有效的清单、分组和 ID')
-    const account = migrate({ ...old, profile: profileName(old.profile) }, agent)
+    const account = migrate({ ...old, profile: profileName(old.profile) })
     const legacySource = createHash('sha256').update(JSON.stringify([old, account])).digest('hex')
     return { account: { ...account, legacySource }, problem: '' }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    return { account: null, problem: `${message}。可在「账号与范围」填写飞书 profile 继续，也可修复旧文件后重新打开设置。` }
+    return { account: null, problem: `${message}。可在「连接」刷新档案选项或选择已有档案，也可修复旧文件后重新打开设置。` }
   }
 }
 
@@ -74,14 +86,14 @@ export async function activeAccount(context: Context, legacyReader: LegacyReader
   }
   const selected = active()
   if (typeof selected === 'string') return fromSaved(selected)
-  const { account, problem } = await legacyPreview(local, legacyReader, context.settings.agent)
+  const { account, problem } = await legacyPreview(local, legacyReader)
   const latest = active()
   if (typeof latest === 'string') return fromSaved(latest)
   if (account && (explicit === undefined || explicit === account.profile)) {
     // 迁移预览期间仍可只读浏览 0.3 的任务。
     return account
   }
-  throw new PluginError(problem || '请先在设置 → 账号与范围选择飞书账号')
+  throw new PluginError(problem || '请先在设置 → 连接选择飞书账号')
 }
 
 export async function* conversations({ host, signal }: Context, archived: boolean, strict = false) {
@@ -121,12 +133,21 @@ export function storeAccount(context: Context, current: Account, changes: Pick<A
   return updated
 }
 
-export async function settingsView(context: Context, legacyReader: LegacyReader, profile?: string, includeProjects = true): Promise<Settings> {
+function withPreviewCatalog(local: ReturnType<typeof storage>, base: Account, identity?: string): Account {
+  const catalog = local.get(catalogKey(base.profile)) as { source?: string; identity?: string; lists: Directory[] } | Directory[] | undefined
+  const cached = Array.isArray(catalog)
+    ? (identity === undefined && !base.legacySource ? catalog : undefined)
+    : catalog?.source === base.legacySource && catalog?.identity === identity ? catalog?.lists : undefined
+  return { ...base, ...(identity ? { profileIdentity: identity } : {}), ...(cached ? { lists: cached } : {}) }
+}
+
+export async function settingsView(context: Context, legacyReader: LegacyReader, profile?: string, includeProjects = true,
+    preview?: false | ((base: Account) => Promise<string | undefined>)): Promise<Settings> {
   const local = storage(context)
   const [active, keys, knownProjects] = await Promise.all([
     local.get(ACTIVE), local.keys(ACCOUNT), includeProjects ? projects(context) : Promise.resolve([])
   ])
-  const { account: legacy, problem: legacyProblem } = await legacyPreview(local, legacyReader, context.settings.agent)
+  const { account: legacy, problem: legacyProblem } = await legacyPreview(local, legacyReader)
   const current = typeof active === 'string' ? active : legacy?.profile ?? ''
   const selected = profile ?? current
   const raw = selected ? storedAccount(local, selected) : undefined
@@ -134,28 +155,40 @@ export async function settingsView(context: Context, legacyReader: LegacyReader,
   const saved = raw && parsed ? { ...raw, prefs: parsed.prefs } : undefined
   const profiles = [...new Set([...keys.map((key) => decodeURIComponent(key.slice(ACCOUNT.length))), ...(legacy ? [legacy.profile] : [])])]
   const base = saved ?? (legacy?.profile === selected ? legacy : blank(selected))
-  const catalog = selected && !saved ? local.get(catalogKey(selected)) as { source?: string; lists: Directory[] } | Directory[] | undefined : undefined
-  const cached = Array.isArray(catalog) ? (!base.legacySource ? catalog : undefined) : catalog?.source === base.legacySource ? catalog?.lists : undefined
-  const account = cached ? { ...base, lists: cached } : base
+  const account = selected && !saved && preview !== false
+    ? withPreviewCatalog(local, base, await preview?.(base)) : base
   return { active: current, profiles, account, projects: knownProjects,
     legacy: legacy && !storedAccount(local, legacy.profile) ? legacy : null, legacyProblem,
-    preferencesProblem: parsed?.invalid.length ? '部分偏好无效，受影响的自动操作已关闭。请核对「领取与会话」及「编号」后保存此账号设置。' : '',
+    preferencesProblem: parsed?.invalid.length ? '部分偏好无效，受影响的自动操作已关闭。请核对「工作方式」后保存此档案设置。' : '',
     archiveProblem: String(local.get(scope(selected) + 'archive-progress') ?? ''),
     numberingProblems: (local.get(`${scope(selected)}numbering-problems`) ?? []) as Settings['numberingProblems'] }
 }
 
 export function assertLegacySource(expected: unknown, current: Account | undefined) {
-  if (expected !== current?.legacySource) throw new PluginError('0.3 配置自上次预览后已变化或不可读取。请重新打开账号设置，核对后保存。')
+  if (expected !== current?.legacySource) throw new PluginError(LEGACY_SOURCE_CHANGED)
 }
 
-export async function saveSettings(context: Context, original: Account, draft: Account, knownProjects: string[], legacyReader: LegacyReader): Promise<Account> {
+export async function saveSettings(context: Context, original: Account, draft: Account, knownProjects: string[], legacyReader: LegacyReader, confirmLegacyImport: boolean,
+    validate: { profile?: (account: Account) => Promise<string | undefined>; numberField?: (account: Account, list: string, id: string) => Promise<void> } = {}): Promise<Account> {
   const profile = profileName(draft.profile)
   return serial(context, scope(profile), async () => {
     const local = storage(context)
     const stored = await savedAccount(context, profile)
-    const current = stored ?? original
-    assertLegacySource(draft.legacySource, current)
-    if (draft.revision !== current.revision) throw new PluginError('此账号的设置已更新，请重新打开设置核对后保存')
+    const base = stored ?? original
+    if (draft.revision !== base.revision || (stored && draft.legacySource) || (!stored && draft.revision > 0))
+      throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+    if (confirmLegacyImport === true && !draft.legacySource) throw new PluginError(LEGACY_SOURCE_CHANGED)
+    assertLegacySource(draft.legacySource, base)
+    if (base.legacySource && confirmLegacyImport !== true) throw new PluginError(accessMessage(WRITE_ACCESS.legacy_import_required))
+    const identity = validate.profile ? await validate.profile(base) : base.profileIdentity
+    if (base.profileIdentity && identity !== base.profileIdentity) throw new PluginError('此档案的身份与已保存档案不一致，请在「连接」重新核对。')
+    if (!stored && draft.profileIdentity !== identity && (draft.profileIdentity || (identity && draft.lists.length)))
+      throw new PluginError('档案身份与当前清单草稿不一致，请在「连接」重新选择并刷新清单。')
+    const current = stored ?? withPreviewCatalog(local, base, identity)
+    const recheckIdentity = async () => {
+      if (identity && validate.profile && await validate.profile(base) !== identity)
+        throw new PluginError('飞书档案身份或目录已变化。请在「连接」刷新后重新选择。')
+    }
     const directory = (value: string | null | undefined, previous: string | null | undefined) => {
       if (value == null || value === previous || knownProjects.includes(value)) return value
       throw new PluginError('工作目录必须来自 Antumi 已使用的项目')
@@ -184,7 +217,13 @@ export async function saveSettings(context: Context, original: Account, draft: A
       const { error } = chooseAgent(await agentCatalog(context), agent)
       if (error) throw new PluginError(error + '。请刷新智能体并重新选择')
     }
-    const account: Account = { profile, ...(current.legacy ? { legacy: true } : {}),
+    if (validate.numberField) for (const list of lists) {
+      if (list.numberField && list.numberField !== current.lists.find(({ id }) => id === list.id)?.numberField) {
+        await recheckIdentity()
+        await validate.numberField(current, list.id, list.numberField)
+      }
+    }
+    const account: Account = { profile, ...(identity ? { profileIdentity: identity } : {}), ...(current.legacy ? { legacy: true } : {}),
       ...(current.onboarded || (draft.onboarded && current.sessionField) ? { onboarded: true } : {}),
       revision: current.revision + 1, lists, sessionField: current.sessionField,
       prefs: {
@@ -192,9 +231,10 @@ export async function saveSettings(context: Context, original: Account, draft: A
       }
     }
     if (draft.legacySource) {
-      const latest = await legacyPreview(local, legacyReader, context.settings.agent)
+      const latest = await legacyPreview(local, legacyReader)
       assertLegacySource(draft.legacySource, latest.account?.profile === profile ? latest.account : undefined)
     }
+    await recheckIdentity()
     local.setMany([[configKey(profile), account], [ACTIVE, profile], ...(!stored && current.legacy ? [[LEGACY_IMPORTED, profile] as const] : [])])
     return account
   })
@@ -219,25 +259,36 @@ export function mergeLists(previous: Directory[], live: LiveList[]): Directory[]
 }
 
 const refreshing = new Map<string, Promise<Account>>()
-export function refreshLists(context: Context, account: Account, lark: Lark, transport: Transport = regulatedLark): Promise<Account> {
-  const key = JSON.stringify([context.dataDir, account.profile, account.legacySource])
+export function refreshLists(context: Context, account: Account, lark: Lark, transport: Transport, expectedRevision: number,
+    verify: (current: Account) => Promise<string | undefined>, selectedIdentity?: unknown): Promise<Account> {
+  const key = JSON.stringify([context.dataDir, account.profile, account.legacySource, expectedRevision, selectedIdentity])
   const existing = refreshing.get(key)
   if (existing) return existing
   const pending = serial(context, `${scope(account.profile)}catalog`, async () => {
     const cache = storage(context)
-    const current = await savedAccount(context, account.profile) ?? account
-    const previous = cache.get(`${scope(account.profile)}catalog-checked`) as { at: number; revision: number } | undefined
-    if (previous && previous.revision === current.revision && Date.now() - previous.at < 2500) return current
+    const saved = await savedAccount(context, account.profile)
+    const current = saved ?? account
+    if (current.revision !== expectedRevision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+    assertLegacySource(account.legacySource, current)
+    const identity = await verify(current)
+    const checkedKey = `${scope(account.profile)}catalog-checked`
+    const previous = cache.get(checkedKey) as { at: number; revision: number; source?: string; identity?: string } | undefined
+    if (previous?.revision === current.revision && previous.source === current.legacySource && previous.identity === identity && Date.now() - previous.at < 2500)
+      return saved ?? withPreviewCatalog(cache, current, identity)
     const live = await taskApi(transport(context, account.profile, lark), account.profile, context.signal).catalog()
     return serial(context, scope(account.profile), async () => {
       const local = storage(context)
       const saved = storedAccount(local, account.profile)
       const current = saved ? { ...saved, prefs: readPreferences(saved.prefs).prefs } : account
+      if (current.revision !== expectedRevision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
       assertLegacySource(account.legacySource, current)
-      const next = { ...current, lists: mergeLists(current.lists, live), revision: current.revision + (saved ? 1 : 0) }
+      if (identity && await verify(current) !== identity) throw new PluginError('飞书档案身份或目录已变化。请在「连接」刷新后重新选择。')
+      const preview = saved ? current : withPreviewCatalog(local, current, identity)
+      const next = { ...preview, lists: mergeLists(preview.lists, live), revision: current.revision + (saved ? 1 : 0) }
+      const provenance = { ...(current.legacySource ? { source: current.legacySource } : {}), ...(identity ? { identity } : {}) }
       if (saved) local.set(configKey(account.profile), { ...saved, lists: next.lists, revision: next.revision })
-      else local.set(catalogKey(account.profile), { ...(current.legacySource ? { source: current.legacySource } : {}), lists: next.lists })
-      local.set(`${scope(account.profile)}catalog-checked`, { at: Date.now(), revision: next.revision })
+      else local.set(catalogKey(account.profile), { ...provenance, lists: next.lists })
+      local.set(checkedKey, { ...provenance, at: Date.now(), revision: next.revision })
       return next
     })
   })

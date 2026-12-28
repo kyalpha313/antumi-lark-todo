@@ -65,7 +65,7 @@ describe('会话与独立验收', () => {
   it('字段不可用的子任务可读，关联失败时不冒充成功', async () => {
     const made = setup()
     made.fixture().set(CHILD, makeTask({ where: [], parent: T, field: false }))
-    expect(await made.call('read_todo', { task: CHILD })).toMatchObject({ stage: '待领取' })
+    expect(await made.call('read_todo', { task: CHILD })).toMatchObject({ stage: '待核实', session: null })
     await expect(made.call('claim_todo', { task: CHILD, confirmed: true, confirm_field: true })).rejects.toThrow('字段')
     expect(made.fixture().get(CHILD)?.session).toBe('')
   })
@@ -118,15 +118,15 @@ describe('编号与字段', () => {
   it('默认关闭，开启需确认，跳过忽略、完成、无映射和多清单项', async () => {
     const first = account()
     const made = setup({ first })
-    await expect(made.page('number_tasks', { ...active, confirm: true })).rejects.toThrow('先启用')
+    await expect(made.page('number_tasks', { ...active, revision: first.revision, confirm: true })).rejects.toThrow('先启用')
     first.prefs.numbering = true
     made.local.set('v4:account:fixture', first)
     made.fixture().set(CHILD, makeTask({ where: [home], custom: { [NUMBER]: '7' }, completedAt: Date.now() }))
     made.fixture().set(OTHER, makeTask({ where: [home] }))
     await made.page('ignore', { ...active, task: OTHER })
     await expect(made.page('number_tasks', active)).rejects.toThrow('先确认')
-    expect(await made.page('number_tasks', { ...active, confirm: true })).toMatchObject({ written: 1 })
-    expect(await made.page('number_tasks', { ...active, confirm: true })).toMatchObject({ written: 0 })
+    expect(await made.page('number_tasks', { ...active, revision: first.revision, confirm: true })).toMatchObject({ written: 1 })
+    expect(await made.page('number_tasks', { ...active, revision: first.revision, confirm: true })).toMatchObject({ written: 0 })
     expect(made.fixture().get(T)?.custom[NUMBER]).toBe('8')
     expect(made.fixture().get(OTHER)?.custom[NUMBER]).toBeUndefined()
   })
@@ -135,7 +135,7 @@ describe('编号与字段', () => {
     first.prefs.numbering = true
     first.prefs.oldNumberComment = true
     const made = setup({ first, task: { custom: { [NUMBER]: '7' } } })
-    await made.page('number_tasks', { ...active, confirm: true })
+    await made.page('number_tasks', { ...active, revision: first.revision, confirm: true })
     await made.call('move_todo', { ...selected, source: home, target: { list: 'L1' } })
     expect(made.fixture().get(T)?.custom[NUMBER]).toBe('7')
     await made.call('move_todo', { ...selected, source: { list: 'L1' }, target: second, confirm_old_comment: true })
@@ -145,11 +145,11 @@ describe('编号与字段', () => {
   })
   it('字段创建只在确认后执行，重复操作找回已创建字段', async () => {
     const made = setup()
-    await expect(made.page('setup_field', { ...active, list: 'L3', kind: 'session' })).rejects.toThrow('请先确认')
-    await made.page('setup_field', { ...active, list: 'L3', kind: 'session', confirm: true })
+    await expect(made.page('setup_field', { ...active, revision: 0, list: 'L3', kind: 'session' })).rejects.toThrow('请先确认')
+    await made.page('setup_field', { ...active, revision: 0, list: 'L3', kind: 'session', confirm: true })
     expect(made.fields.get('L3')).toMatchObject([{ guid: FIELD }])
     expect(made.calls.filter(({ cmd }) => cmd === 'task custom_fields add')).toHaveLength(1)
-    await made.page('setup_field', { ...active, list: 'L3', kind: 'session', confirm: true })
+    await made.page('setup_field', { ...active, revision: 0, list: 'L3', kind: 'session', confirm: true })
     expect(made.calls.filter(({ cmd }) => cmd === 'task custom_fields add')).toHaveLength(1)
   })
 })
@@ -308,7 +308,7 @@ describe('验收回归 · 关联范围和批量回执', () => {
     first.prefs.numbering = true
     first.prefs.oldNumberComment = true
     const made = setup({ first, task: { custom: { [NUMBER]: '6' } } })
-    await made.page('number_tasks', { ...active, confirm: true })
+    await made.page('number_tasks', { ...active, revision: first.revision, confirm: true })
     made.limits.push({ cmd: 'task +comment', remaining: 1, error: new Error('403 permission denied') })
     const plan = await made.preview({ source: home, target: second })
     await expect(made.claim(plan)).rejects.toThrow('403')

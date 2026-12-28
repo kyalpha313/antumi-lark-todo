@@ -1,15 +1,18 @@
 import { PluginError, type PluginPages, type PluginPageContext } from '@antumi/plugin-sdk'
 import { agentCatalog } from './agents.js'
 import { BudgetError, withBudget } from './budget.js'
-import { boardRead, familyRead, invalidateViews } from './reads.js'
+import { assertView, boardRead, boardSnapshot, familyRead, invalidateViews, VIEW_CHANGED } from './reads.js'
 import { coolingOff, regulatedLark, type Transport } from './rate.js'
 import { serial, storage } from './storage.js'
-import { activeAccount, assertLegacySource, profileName, refreshLists, savedAccount, saveSettings, scope, settingsView, storeAccount } from './config.js'
+import { activeAccount, assertLegacySource, checkSaved, profileName, refreshLists, savedAccount, saveSettings, scope, settingsView, storeAccount, writeAccess } from './config.js'
 import type { LegacyReader } from './config.js'
 import { readLegacy, runLark, type Lark } from './lark.js'
-import type { Account, Membership, Mode } from './row.js'
+import type { Account, Board, BoardReply, Membership, Mode } from './row.js'
+import { viewScope } from './view-evidence.js'
 import { guidOf } from './todos.js'
-import { checkSaved, point, taskIds, work } from './work.js'
+import { point, problem, taskIds, work } from './work.js'
+import { profileByName, profileCatalog, profileGuard, verifyProfileSelection, type ProfileReader } from './profiles.js'
+import { accessMessage, WRITE_ACCESS } from './access.js'
 
 type Params = Record<string, unknown>
 const values = (params: unknown): Params => (typeof params === 'object' && params !== null ? params : {}) as Params
@@ -24,65 +27,136 @@ export function membership(value: unknown): Membership | null {
   return { list: field(params, 'list'), group: typeof params.group === 'string' && params.group ? params.group : null }
 }
 
-export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLegacy, transport: Transport = regulatedLark): PluginPages {
+export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLegacy, transport: Transport = regulatedLark, profiles?: ProfileReader): PluginPages {
   const open = async (params: Params, context: PluginPageContext) => {
     const account = await activeAccount(context, legacy, typeof params.profile === 'string' ? params.profile : undefined)
-    return { account, task: () => guidOf(field(params, 'task')), service: work(context, account, lark, transport) }
+    const check = profileGuard(context, account, profiles)
+    return { account, task: () => guidOf(field(params, 'task')), service: work(context, account, lark, transport, check), check }
   }
+  const savedGuard = (context: PluginPageContext, account: Account, active: boolean, identity = account.profileIdentity) =>
+    profileGuard(context, { ...account, profileIdentity: identity }, profiles, () => {
+      checkSaved(context, account)
+      if (active && storage(context).get('v4:active') !== account.profile)
+        throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+    })
   const locked = async <T>(params: Params, context: PluginPageContext, action: (opened: Awaited<ReturnType<typeof open>>) => Promise<T>) => {
-    const profile = (await open(params, context)).account.profile
-    return serial(context, scope(profile), async () => {
-      const current = await open({ ...params, profile }, context)
-      await checkSaved(context, current.account)
-      try { return await action(current) } finally { invalidateViews(context, profile) }
+    const { account, task } = await open(params, context)
+    return serial(context, scope(account.profile), async () => {
+      const check = savedGuard(context, account, true)
+      await check?.()
+      try {
+        return await action({ account, task, service: work(context, account, lark, transport, check), check })
+      } finally { invalidateViews(context, account.profile) }
     })
   }
   const edit = async (params: Params, context: PluginPageContext, loadProjects = false) => {
     const selected = profileName(params.profile)
-    return (await settingsView(context, legacy, selected, loadProjects)).account
+    return (await settingsView(context, legacy, selected, loadProjects, false)).account
+  }
+  const settingsLocked = async <T>(args: Params, context: PluginPageContext, action: (account: Account, service: ReturnType<typeof work>) => Promise<T>, active = true) => {
+    const profile = profileName(args.profile)
+    return serial(context, scope(profile), async () => {
+      const account = await savedAccount(context, profile)
+      if (!account || account.revision !== args.revision || (active && storage(context).get('v4:active') !== profile))
+        throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+      const identity = await verifyProfileSelection(context, account, args.profileIdentity, profiles)
+      const check = savedGuard(context, account, active, identity)
+      await check?.()
+      return action(account, work(context, account, lark, transport, check))
+    })
+  }
+
+  const validateRead = async (context: PluginPageContext, account: Account, signature: string) => {
+    await profileGuard(context, account, profiles)?.()
+    const current = await activeAccount(context, legacy, account.profile)
+    await assertView(context, account, signature)
+    if (viewScope(context, current) !== signature) throw new PluginError(VIEW_CHANGED)
   }
 
   const handlers: PluginPages['todos'] = {
-    async list(params, context) {
+    async list(params, context): Promise<BoardReply | null> {
       const args = values(params)
       const mode: Mode = args.mode === 'ignored' ? 'ignored' : args.mode === 'done' || args.done === true ? 'done' : 'open'
       const { account, service } = await open(args, context)
-      const board = await boardRead(context, account, mode, () => service.board(mode), args.refresh === true)
-      return { ...board, rows: await Promise.all(board.rows.map((row) => service.viewFeedback(row, Boolean(board.stale)))) }
+      const signature = viewScope(context, account)
+      const board = args.snapshot === true ? boardSnapshot(context, account, mode) :
+        await boardRead(context, account, mode, (publish) => service.board(mode, publish, args.refresh === true), args.refresh === true)
+          .catch((error: unknown) => {
+            if (!account.legacySource) throw error
+            return { profile: account.profile, loadError: problem(error) }
+          })
+      if (!board || 'loadError' in board) {
+        await validateRead(context, account, signature)
+        return board && { ...board, writeAccess: writeAccess(context, account) }
+      }
+      const current = await service.readThrough(board.rows, mode, board.lists)
+      const rows = await Promise.all(current.map((row) => service.viewFeedback(row, Boolean(board.stale))))
+      await validateRead(context, account, signature)
+      return { ...board, rows, writeAccess: writeAccess(context, account) }
     },
     async detail(params, context) {
-      const { service, task } = await open(values(params), context)
-      return service.viewFeedback(await service.detail(task()))
+      const { account, service, task } = await open(values(params), context)
+      const signature = viewScope(context, account)
+      const row = await service.viewFeedback(await service.detail(task()))
+      await validateRead(context, account, signature)
+      return row
     },
     async family(params, context) {
       const { account, service, task } = await open(values(params), context)
       const guid = task()
-      const family = await familyRead(context, account.profile, guid, account.revision, () => service.childRows(guid), values(params).refresh === true)
-      return { ...family, rows: await Promise.all(family.rows.map((row) => service.viewFeedback(row))) }
+      const signature = viewScope(context, account)
+      const refresh = values(params).refresh === true
+      const family = await familyRead(context, account, guid, () => service.childRows(guid, refresh), refresh)
+      const current = await service.readThrough(family.rows, 'open', account.lists, true)
+      const rows = await Promise.all(current.map((row) => service.viewFeedback(row)))
+      await validateRead(context, account, signature)
+      const completed = (items: Board['rows']) => items.filter(({ completedAt }) => completedAt).length
+      return { ...family, rows, total: family.total + rows.length - family.rows.length,
+        done: family.done + completed(rows) - completed(family.rows) }
     },
     async settings(params, context) {
-      const { profile, projects } = values(params)
-      return settingsView(context, legacy, profile ? profileName(profile) : undefined, projects !== false)
+      const { profile, projects, byName, profileIdentity } = values(params)
+      const selected = byName === true ? profileByName(profile, profiles) : profile ? profileName(profile) : undefined
+      const preview = profiles ? (profileIdentity === undefined ? false as const
+        : (base: Account) => verifyProfileSelection(context, base, profileIdentity, profiles)) : undefined
+      return settingsView(context, legacy, selected, projects !== false, preview)
     },
     async list_agents(_params, context) {
       return agentCatalog(context)
+    },
+    async list_profiles(_params, context) {
+      return profileCatalog(context, profiles)
     },
     async refresh_lists(params, context) {
       const args = values(params)
       const account = await edit(args, context)
       if (Object.hasOwn(args, 'legacySource')) assertLegacySource(args.legacySource ?? undefined, account)
-      return refreshLists(context, account, lark, transport)
+      if (args.revision !== undefined && args.revision !== account.revision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+      return refreshLists(context, account, lark, transport, account.revision,
+        (current) => verifyProfileSelection(context, current, args.profileIdentity, profiles), args.profileIdentity)
     },
     async save_settings(params, context) {
-      const draft = values(params).draft as Account | undefined
+      const args = values(params)
+      const draft = args.draft as Account | undefined
       if (!draft || !Array.isArray(draft.lists) || !draft.prefs || !Array.isArray(draft.prefs.extra)) throw new PluginError('缺少设置草稿')
-      const view = await settingsView(context, legacy, profileName(draft.profile))
-      return saveSettings(context, view.account, draft, view.projects, legacy)
+      const view = await settingsView(context, legacy, profileName(draft.profile), true, false)
+      const saved = await saveSettings(context, view.account, draft, view.projects, legacy, args.confirmLegacyImport === true, {
+        profile: (current) => verifyProfileSelection(context, current, args.profileIdentity, profiles),
+        numberField: async (current, list, id) => {
+          const fields = await work(context, current, lark, transport).api.listFields(list)
+          if (!fields.some((field) => field.type === 'number' && field.guid === id)) throw new PluginError('所选数字字段已不可用，请在清单内重新查找。')
+        }
+      })
+      invalidateViews(context, saved.profile)
+      return saved
     },
     async preview(params, context) {
       const args = values(params)
-      const { service, task } = await open(args, context)
-      return service.preview(task(), args.source !== undefined || args.target !== undefined ? { source: membership(args.source), target: membership(args.target) } : undefined)
+      const { account, service, task } = await open(args, context)
+      const signature = viewScope(context, account)
+      const preview = await service.preview(task(), args.source !== undefined || args.target !== undefined ? { source: membership(args.source), target: membership(args.target) } : undefined)
+      await validateRead(context, account, signature)
+      return preview
     },
     async claim(params, context) {
       const args = values(params)
@@ -96,8 +170,11 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       if (args.verify === true) return locked(args, context, ({ service, task }) => service.claimStatus(task(), true, {
         version: typeof args.version === 'number' ? args.version : undefined, attempt: typeof args.attempt === 'string' ? args.attempt : undefined
       }))
-      const { service, task } = await open(args, context)
-      return service.claimStatus(task(), false)
+      const { account, service, task } = await open(args, context)
+      const signature = viewScope(context, account)
+      const status = await service.claimStatus(task(), false)
+      await validateRead(context, account, signature)
+      return status
     },
     async retry_start(params, context) {
       const args = values(params)
@@ -121,22 +198,11 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
     },
     async ignore(params, context) {
       const args = values(params)
-      const opened = await open(args, context)
-      return serial(context, scope(opened.account.profile), async () => {
-        const { service, task } = await open({ ...args, profile: opened.account.profile }, context)
-        const result = await service.ignore(task(), taskIds(args.children))
-        invalidateViews(context, opened.account.profile)
-        return result
-      })
+      return locked(args, context, ({ service, task }) => service.ignore(task(), taskIds(args.children)))
     },
     async restore(params, context) {
       const args = values(params)
-      const opened = await open(args, context)
-      await serial(context, scope(opened.account.profile), async () => {
-        const { service } = await open({ ...args, profile: opened.account.profile }, context)
-        await service.restore(taskIds(args.tasks), typeof args.undo === 'string' ? args.undo : undefined)
-        invalidateViews(context, opened.account.profile)
-      })
+      await locked(args, context, ({ service }) => service.restore(taskIds(args.tasks), typeof args.undo === 'string' ? args.undo : undefined))
       return null
     },
     async open(params, context) {
@@ -153,31 +219,41 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
     async number_tasks(params, context) {
       const args = values(params)
       if (args.confirm !== true) throw new PluginError('请先确认编号写入')
-      return locked(args, context, async ({ account, service }) => {
+      return settingsLocked(args, context, async (account, service) => {
         if (account.prefs.numbering !== true) throw new PluginError('请先启用编号并保存设置')
         await service.authorizeNumbers()
-        return service.backfill()
+        try { return await service.backfill() } finally { invalidateViews(context, account.profile) }
       })
     },
     async discover_session(params, context) {
       const args = values(params)
-      return locked(args, context, async ({ account, service }) => {
+      return settingsLocked(args, context, async (account, service) => {
         const guid = await service.discoverSession()
         return guid && guid !== account.sessionField ? storeAccount(context, account, { sessionField: guid }) : account
       })
     },
+    async number_fields(params, context) {
+      const args = values(params)
+      return settingsLocked(args, context, async (account, service) => {
+        const id = field(args, 'list')
+        if (!account.lists.some((list) => list.id === id && !list.missing && !list.hidden)) throw new PluginError('请从当前清单选择字段归属')
+        const fields = await service.api.listFields(id)
+        return fields.filter(({ guid, name, type }) => typeof guid === 'string' && guid && typeof name === 'string' && name && type === 'number')
+          .map(({ guid, name }) => ({ id: String(guid), name: String(name) }))
+      }, false)
+    },
     async setup_field(params, context) {
       const args = values(params)
       if (args.confirm !== true) throw new PluginError('请先确认飞书字段写入')
-      const profile = profileName(args.profile)
-      return serial(context, scope(profile), async () => {
-        const account = await savedAccount(context, profile)
-        if (!account) throw new PluginError('请先保存此账号的设置')
+      return settingsLocked(args, context, async (account, service) => {
         const list = account.lists.find((item) => item.id === field(args, 'list') && !item.hidden && !item.missing)
         if (!list) throw new PluginError('请从当前清单选择字段归属')
         const kind = args.kind === 'number' ? 'number' : 'session'
         if (kind === 'number' && account.prefs.numbering !== true) throw new PluginError('请先启用编号并保存设置')
-        const guid = await work(context, account, lark, transport).fieldSetup(list, kind)
+        const guid = await service.fieldSetup(list, kind)
+        try { await service.checkCurrent() } catch (error) {
+          throw new PluginError('字段操作结果待核实。' + problem(error))
+        }
         if (kind === 'session') return { account: guid === account.sessionField ? account : storeAccount(context, account, { sessionField: guid }) }
         return { guid }
       })

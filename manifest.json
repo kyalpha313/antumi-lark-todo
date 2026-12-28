@@ -1,6 +1,6 @@
 {
   "id": "kyalpha313.lark-todo",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "name": "飞书待办",
   "description": "在 Antumi 浏览、领取和验收飞书待办，按账号配置项目目录与工作指引。",
   "engines": {
@@ -373,15 +373,6 @@
       {
         "id": "numbering",
         "every": 30
-      }
-    ],
-    "settings": [
-      {
-        "key": "agent",
-        "type": "text",
-        "label": "0.3 迁移使用的历史智能体标识",
-        "required": false,
-        "hint": "仅用于导入 0.3 的历史值。日常请在待办页「设置 → 领取与会话」从 Antumi 清单选择。"
       }
     ]
   },

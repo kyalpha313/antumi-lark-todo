@@ -41,7 +41,7 @@ export function dateText(at: number, zone: string, dateOnly = false): string {
   return `${part('year')}-${part('month')}-${part('day')}${dateOnly ? '' : ` ${part('hour')}:${part('minute')}`}`
 }
 
-export function dueText(due: Json | undefined, zone: string): string | null {
+export function dueText(due: Json | null | undefined, zone: string): string | null {
   const at = Number(due?.timestamp ?? 0)
   if (!at) return null
   return dateText(at, zone, due?.is_all_day === true) || null
@@ -64,20 +64,61 @@ export async function limited<T, R>(values: readonly T[], action: (value: T) => 
   return results
 }
 
-function normalize(task: Json, guid: string, detail: boolean, fallback: Membership[] = [], fallbackGroupsKnown = Object.hasOwn(task, 'section_guid')) {
+const knownSection = (value: unknown): boolean => value === null || typeof value === 'string'
+type LocationEvidence = { where: Membership[]; knownGroups: string[]; membershipsKnown: boolean }
+
+function membershipEvidence(task: Json, fallback: Map<string, string | null | undefined>, detail: boolean): LocationEvidence {
+  const where = new Map(fallback)
+  const listed = Array.isArray(task.tasklists)
+  const memberships = new Map<string, string | null | undefined>()
+  let complete = listed
+  for (const at of items(task.tasklists)) {
+    const list = idOf(at?.tasklist_guid)
+    if (!list) { complete = false; continue }
+    const group = knownSection(at.section_guid) ? idOf(at.section_guid) || null : undefined
+    const prior = memberships.get(list)
+    memberships.set(list, prior !== undefined && group !== undefined && prior !== group ? undefined : group !== undefined ? group : prior)
+  }
+  if (complete && (detail || [...fallback.keys()].every((list) => memberships.has(list)))) {
+    for (const list of where.keys()) if (!memberships.has(list)) where.delete(list)
+  } else complete = false
+  for (const [list, group] of memberships) {
+    const prior = where.get(list)
+    where.set(list, prior !== undefined && group !== undefined && prior !== group ? undefined : group !== undefined ? group : prior)
+  }
+  return {
+    where: [...where].map(([list, group]) => ({ list, group: group ?? null })),
+    knownGroups: [...where].filter(([, group]) => group !== undefined).map(([list]) => list),
+    membershipsKnown: complete
+  }
+}
+
+const taskVersion = (value: unknown) => {
+  const text = typeof value === 'string' || typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : ''
+  return /^(?:[1-9]\d*)$/.test(text) ? text : null
+}
+
+export const normalizeDescription = (text: string) => text.replaceAll('\\n', '\n').replace(/\r\n?/g, '\n')
+
+function normalize(task: Json, guid: string, detail: boolean, fallback = new Map<string, string | null | undefined>()) {
   const assignees = items(task.members).filter(({ role }) => role === 'assignee').map(({ id }) => idOf(id)).filter(Boolean).sort()
   const children = typeof task.subtask_count === 'number' ? task.subtask_count : NaN
+  const membership = membershipEvidence(task, fallback, detail)
   return {
-    guid, version: /^(?:[1-9]\d*)$/.test(String(task.updated_at ?? '')) ? String(task.updated_at) : null, exact: detail, detail: detail || (Array.isArray(task.tasklists) && Array.isArray(task.custom_fields)), membershipsKnown: Array.isArray(task.tasklists), assigneesKnown: Array.isArray(task.members), groupKnown: detail || Array.isArray(task.tasklists) || fallbackGroupsKnown,
-    hasFields: detail || Array.isArray(task.custom_fields), fieldsReported: Array.isArray(task.custom_fields), completionKnown: completionKnown(task), title: String(task.summary ?? ('任务 ' + guid)), due: task.due as Json | undefined, completedAt: finished(task) || null,
-    url: typeof task.url === 'string' ? task.url : null, parent: maybeGuid(task.parent_task_guid ?? task.ancestor_guid),
+    guid, version: taskVersion(task.updated_at),
+    exact: detail, detail: detail || (Array.isArray(task.tasklists) && Array.isArray(task.custom_fields)),
+    ...membership, assigneesKnown: Array.isArray(task.members), groupKnown: membership.where.length === membership.knownGroups.length && (membership.where.length > 0 || membership.membershipsKnown),
+    hasFields: detail || Array.isArray(task.custom_fields), fieldsReported: Array.isArray(task.custom_fields), completionKnown: completionKnown(task),
+    titleKnown: typeof task.summary === 'string', title: String(task.summary ?? ('任务 ' + guid)), due: (task.due ?? null) as Json | null, completedAt: finished(task) || null,
+    url: typeof task.url === 'string' ? task.url : null, urlKnown: typeof task.url === 'string' || task.url === null,
+    parent: maybeGuid(task.parent_task_guid ?? task.ancestor_guid), parentKnown: Object.hasOwn(task, 'parent_task_guid') || Object.hasOwn(task, 'ancestor_guid'),
     children: Number.isInteger(children) && children >= 0 ? children : null,
-    where: Array.isArray(task.tasklists) ? items(task.tasklists).flatMap((at): Membership[] => at.tasklist_guid ? [{ list: String(at.tasklist_guid), group: idOf(at.section_guid) || null }] : []) : fallback,
-    assignees, description: String(task.description ?? '').replaceAll('\\n', '\n'), fields: items(task.custom_fields)
+    assignees, descriptionKnown: typeof task.description === 'string' || task.description === null,
+    description: normalizeDescription(String(task.description ?? '')), fields: items(task.custom_fields)
   }
 }
 export type Task = ReturnType<typeof normalize>
-export const attribute = (task: Task, field: string): Json | undefined => task.fields.find(({ guid }) => field && guid === field)
+export const attribute = (task: Task, field: string): Json | undefined => task.fields.find((item) => item?.guid === field && field)
 export const sessionOf = (task: Task, field: string): string | null => idOf(attribute(task, field)?.text_value) || null
 
 export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
@@ -86,8 +127,7 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
     signal.throwIfAborted()
     return run([...args, '--profile', profile, '--as', 'user'], signal)
   }
-  const pages = async (request: (params: Json) => Promise<Json>, before?: () => void) => {
-    const result: Json[] = []
+  async function* pageRows(request: (params: Json) => Promise<Json>, before?: () => void) {
     const seen = new Set<string>()
     let token: string | undefined
     do {
@@ -95,12 +135,16 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
       const page = await request({ page_size: 50, ...(token ? { page_token: token } : {}) })
       if (before && (!Array.isArray(page.items) || typeof page.has_more !== 'boolean')) throw new PluginError('飞书未提供可核实的分页范围')
       if (!Array.isArray(page.items) && (!Object.hasOwn(page, 'has_more') || page.items != null)) throw new PluginError('飞书返回的分页数据不完整，请重试')
-      result.push(...items(page.items))
-      if (!page.has_more) return result
+      yield items(page.items)
+      if (!page.has_more) return
       token = idOf(page.page_token)
       if (!token || seen.has(token)) throw new PluginError('飞书分页未完成，请重试')
       seen.add(token)
     } while (token)
+  }
+  const pages = async (request: (params: Json) => Promise<Json>, before?: () => void) => {
+    const result: Json[] = []
+    for await (const rows of pageRows(request, before)) result.push(...rows)
     return result
   }
   const get = async (guid: string): Promise<Task> => {
@@ -110,8 +154,53 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
   }
   const patch = (guid: string, task: Json) => lark('task', 'tasks', 'patch', '--params', json({ task_guid: guid }), '--data',
     json({ task, update_fields: Object.keys(task) }))
-  const listed = (list: string, completed: boolean, before?: () => void) => pages((params) =>
-    lark('task', 'tasklists', 'tasks', '--params', json({ ...params, tasklist_guid: list, completed })), before)
+  const listRequest = (list: string, completed: boolean) => (params: Json) =>
+    lark('task', 'tasklists', 'tasks', '--params', json({ ...params, tasklist_guid: list, completed }))
+  const listed = (list: string, completed: boolean, before?: () => void) => pages(listRequest(list, completed), before)
+  const groups = async (id: string) => (await pages((params) => lark('task', 'sections', 'list',
+    '--params', json({ ...params, resource_type: 'tasklist', resource_id: id })), () => undefined)).map((group) => {
+    if (!idOf(group.guid) || typeof group.name !== 'string') throw new PluginError('飞书返回了缺少 ID 或名称的分组')
+    return { id: String(group.guid), name: group.name as string, default: group.is_default === true }
+  })
+  const listTasks = async (lists: string[], completed: boolean, publish?: (snapshot: () => Task[]) => Promise<void>) => {
+    const unique = new Map<string, { raw: Json; version: string | null; places: Map<string, string | null | undefined>; direct: Map<string, string | null | undefined>; fields: Map<string, Json | null> }>()
+    const all = () => [...unique].map(([guid, { raw, version, places, direct, fields }]) =>
+      normalize({ ...raw, updated_at: version, tasklists: [...places].map(([tasklist_guid, section_guid]) => ({ tasklist_guid, section_guid })),
+        custom_fields: [...fields.values()].filter((field) => field !== null) }, guid, false, direct))
+    await limited(lists, async (list) => {
+      for await (const rows of pageRows(listRequest(list, completed), () => undefined)) {
+        for (const raw of rows) {
+          const guid = maybeGuid(raw.guid)
+          if (!guid) throw new PluginError('飞书任务列表缺少任务 GUID')
+          const version = taskVersion(raw.updated_at)
+          const saved = unique.get(guid) ?? { raw: {}, version, places: new Map(), direct: new Map(), fields: new Map() }
+          if (saved.version !== version) saved.version = null
+          const merge = (into: Map<string, string | null | undefined>, key: string, value: unknown) => {
+            if (!knownSection(value)) { if (!into.has(key)) into.set(key, undefined); return }
+            const group = idOf(value) || null
+            const prior = into.get(key)
+            into.set(key, prior !== undefined && prior !== group ? undefined : group)
+          }
+          merge(saved.direct, list, raw.section_guid)
+          for (const location of items(raw.tasklists)) {
+            if (idOf(location?.tasklist_guid)) merge(saved.places, location.tasklist_guid, location.section_guid)
+          }
+          for (const field of items(raw.custom_fields)) {
+            const key = idOf(field?.guid)
+            if (!key) continue
+            const previous = saved.fields.get(key)
+            if (previous === undefined || previous && JSON.stringify(previous) === JSON.stringify(field)) saved.fields.set(key, field)
+            else saved.fields.set(key, null)
+          }
+          const values = Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined))
+          saved.raw = { ...saved.raw, ...values, ...(completed || completionKnown(raw) ? {} : { completed_at: 0 }) }
+          unique.set(guid, saved)
+        }
+        if (publish && rows.length) await publish(all)
+      }
+    })
+    return all()
+  }
   const listCatalog = (before?: () => void) => pages((params) => lark('task', 'tasklists', 'list', '--params', json(params)), before)
   const childPages = (guid: string, before?: () => void) => pages((params) =>
     lark('task', 'subtasks', 'list', '--params', json({ ...params, task_guid: guid })), before)
@@ -141,27 +230,16 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
       return limited(lists, async (list) => {
         const id = idOf(list.guid)
         if (!id || typeof list.name !== 'string') throw new PluginError('飞书返回了缺少 ID 或名称的清单')
-        const groups = await pages((params) => lark('task', 'sections', 'list', '--params', json({ ...params, resource_type: 'tasklist', resource_id: id })))
-        return { id, name: list.name as string, groups: groups.map((group) => {
-          if (!idOf(group.guid) || typeof group.name !== 'string') throw new PluginError('飞书返回了缺少 ID 或名称的分组')
-          return { id: String(group.guid), name: group.name as string, default: group.is_default === true }
-        }) }
+        return { id, name: list.name as string, groups: await groups(id) }
       })
     },
+    groups, listTasks,
     async tasks(lists: string[], completed: boolean, since = 0) {
-      const feeds = await limited(lists, async (list) => ({ list, rows: await listed(list, completed) }))
-      const unique = new Map<string, { raw: Json; where: Membership[]; groupsKnown: boolean }>()
-      for (const { list, rows } of feeds) for (const raw of rows) {
-        const guid = maybeGuid(raw.guid)
-        if (!guid) throw new PluginError('飞书任务列表缺少任务 GUID')
-        if (completed && finished(raw) && finished(raw) < since) continue
-        const previous = unique.get(guid)
-        unique.set(guid, { raw: { ...previous?.raw, ...raw }, groupsKnown: (previous?.groupsKnown ?? true) && Object.hasOwn(raw, 'section_guid'), where: [...(previous?.where ?? []), { list, group: idOf(raw.section_guid) || null }] })
-      }
-      const missing = [...unique].filter(([, { raw }]) => typeof raw.summary !== 'string' || (completed && !finished(raw))).slice(0, 6)
-      const details = new Map(await limited(missing, async ([guid]) => [guid, await get(guid)] as const))
-      const tasks = [...unique].map(([guid, { raw, where, groupsKnown }]) => details.get(guid) ?? normalize(raw, guid, false, where, groupsKnown))
-      return tasks.filter((task) => completed ? (task.completedAt ?? 0) >= since && task.completedAt !== null : !task.completedAt)
+      const tasks = (await listTasks(lists, completed)).filter((task) => !completed || !task.completedAt || task.completedAt >= since)
+      const missing = tasks.filter((task) => !task.titleKnown || (completed && !task.completedAt)).slice(0, 6)
+      const details = new Map(await limited(missing, async ({ guid }) => [guid, await get(guid)] as const))
+      return tasks.map((task) => details.get(task.guid) ?? task)
+        .filter((task) => completed ? (task.completedAt ?? 0) >= since && task.completedAt !== null : !task.completedAt)
     },
     async children(guid: string) {
       const rows = await childPages(guid)
