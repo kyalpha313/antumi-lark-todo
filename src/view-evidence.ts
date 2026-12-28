@@ -7,7 +7,8 @@ export const generationKey = (profile: string) => scope(profile) + 'view-generat
 const DETAIL_TTL = 10 * 60_000
 const DETAIL_LIMIT = 512
 
-export function invalidateViews(context: Context, profile: string): void {
+export function invalidateViews(context: Context, profile: string, localOnly = false): void {
+  if (!localOnly) storage(context).update(scope(profile) + 'detail-generation', value => Number(value ?? 0) + 1)
   storage(context).update(generationKey(profile), (value) => Number(value ?? 0) + 1)
 }
 
@@ -43,6 +44,9 @@ export function viewEvidence(context: Context, account: Account) {
   const local = storage(context)
   const namespace = scope(account.profile)
   const signature = viewScope(context, account)
+  // Local ignore/restore changes board membership only, never the remote detail.
+  const detailScope = JSON.stringify([account.profile, account.revision, account.legacySource, account.sessionField,
+    account.profileIdentity, account.prefs.zone, account.prefs.recent, Number(local.get(namespace + 'detail-generation') ?? 0)])
   type Sample = { scope: string; at: number; order: number; task: ReturnType<typeof displayEvidence> }
   const prefix = namespace + 'view-detail:'
   const permissions = namespace + 'view-field:'
@@ -64,7 +68,7 @@ export function viewEvidence(context: Context, account: Account) {
     },
     get(guid: string): { order: number; task: Task } | undefined {
       const item = local.get(prefix + guid) as Sample | undefined
-      if (item?.scope !== signature || !item.at || Date.now() - item.at >= DETAIL_TTL) return
+      if (item?.scope !== detailScope || !item.at || Date.now() - item.at >= DETAIL_TTL) return
       return { order: item.order, task: { ...item.task, description: '', descriptionKnown: false, assignees: [] } }
     },
     remember(task: Task, order: number) {
@@ -72,7 +76,7 @@ export function viewEvidence(context: Context, account: Account) {
       local.update(prefix + task.guid, (value) => {
         const previous = value as Sample | undefined
         if (previous && previous.order >= order && previous.at >= at - DETAIL_TTL) return previous
-        return { scope: signature, order, at, task: displayEvidence(task, account) }
+        return { scope: detailScope, order, at, task: displayEvidence(task, account) }
       }, retention(at))
     }
   }

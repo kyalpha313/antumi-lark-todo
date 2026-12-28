@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { FIELD, makeTask, setup, T } from './test-setup.js'
+import { account, CHILD, FIELD, home, makeTask, second, setup, T } from './test-setup.js'
 import type { Board, Row } from './row.js'
 import { linkKey } from './work.js'
 
@@ -215,9 +215,8 @@ it('会话工具、页面与详情同一口径，领取重试不重写', async (
   expect(await m.page('list')).toMatchObject({ rows: [{ stage: '进行中', conversation: { id: 'c1' } }] })
 })
 
-it.each(['未挂载', '错误类型', '权限不足', '异常格式', '字段内容异常', '缺少版本'])('真正异常保留恢复入口，不能报告全部成功或领取：%s', async kind => {
+it.each(['错误类型', '权限不足', '异常格式', '字段内容异常', '缺少版本'])('真正异常保留恢复入口，不能报告全部成功或领取：%s', async kind => {
   const m = sparse()
-  if (kind === '未挂载') m.fields.delete('L1')
   if (kind === '错误类型') m.fields.get('L1')![0]!.type = 'number'
   if (kind === '权限不足') m.limits.push({ cmd: 'task custom_fields list', remaining: 10, error: new Error('403') })
   if (kind === '异常格式') m.inspect.detail = task => ({ ...task, custom_fields: null })
@@ -304,4 +303,159 @@ it('释放后可重新领取，后续摘要若显示新会话则停止自动推�
   await expect(m.preview()).rejects.toThrow()
   await expect(m.call('claim_todo', select)).rejects.toThrow()
   expect(writes(m)).toHaveLength(2)
+})
+
+it.each(['未配置', '未挂载'])('缺少字段只需设置一次，仍可本地忽略：%s', async kind => {
+  const first = account()
+  if (kind === '未配置') first.sessionField = ''
+  const m = setup({ first, listing: 'section', task: { version: '101', field: false } })
+  m.fields.delete('L1')
+  expect(await m.page('list')).toMatchObject({ rows: [{ stage: '待领取', prepareField: true, verified: false }] })
+  await m.page('ignore', { task: T, profile: 'fixture' })
+  expect(writes(m)).toHaveLength(0)
+})
+
+it('省略值也能核实两次并明确续领，复用原会话', async () => {
+  const m = sparse()
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('关联超时') })
+  await expect(m.claim(await m.preview())).rejects.toThrow()
+  const verify = { profile: 'fixture', task: T, verify: true }
+  expect(await m.page('claim_status', verify)).toMatchObject({ conversation: 'new-1', resume: false })
+  expect(await m.page('claim_status', verify)).toMatchObject({ resume: true })
+  const plan = await m.preview()
+  await expect(m.claim(plan)).rejects.toThrow()
+  expect(await m.claim(plan, { retryBinding: true })).toMatchObject({ conversation: 'new-1' })
+  expect(m.plugin.calls.filter(({method}) => method === 'conversations.create')).toHaveLength(1)
+  expect(writes(m)).toHaveLength(2)
+})
+
+it('省略值时可以核对并放弃未成功的创建', async () => {
+  const m = sparse()
+  m.reject.createNotSent = true
+  await expect(m.claim(await m.preview())).rejects.toThrow()
+  const plan = await m.preview()
+  await m.page('abandon_claim_creation', { task: T, attempt: plan.attempt, confirm: true })
+  m.reject.createNotSent = false
+  await m.claim(await m.preview())
+  expect(writes(m)).toHaveLength(1)
+})
+
+it('无独立清单子项选择清单并确认后才加入并领取，忽略不改飞书', async () => {
+  const m = sparse()
+  m.fixture().set(CHILD, makeTask({ parent: T, where: [], version: '102' }))
+  const args = { task: CHILD }
+  expect(await m.page('detail', args)).toMatchObject({ stage: '待领取' })
+  await m.page('ignore', args)
+  await m.page('restore', { tasks: [CHILD] })
+  expect(m.fixture().get(CHILD)?.where).toEqual([])
+  expect(await m.preview(args)).toMatchObject({ path: null })
+  const plan = await m.preview({ ...args, source: null, target: home })
+  expect(m.fixture().get(CHILD)?.where).toEqual([])
+  await m.claim(plan, args)
+  expect(m.fixture().get(CHILD)?.where).toEqual([home])
+  expect(writes(m)).toHaveLength(1)
+})
+
+it('多归属省略值时选择原清单，同清单领取保留其他归属', async () => {
+  const m = sparse()
+  m.fixture().get(T)!.where = [home, second]
+  expect(await m.preview()).toMatchObject({ path: null })
+  await m.claim(await m.preview({ source: home, target: home }))
+  expect(m.fixture().get(T)?.where).toEqual([home, second])
+})
+
+it('省略值允许更换清单，目标字段缺失时禁止先移动', async () => {
+  const m = sparse()
+  const plan = await m.preview({ source: home, target: second })
+  m.fields.delete('L2')
+  await expect(m.claim(plan)).rejects.toThrow()
+  expect(m.fixture().get(T)?.where).toEqual([home])
+  m.fields.set('L2', m.fields.get('L1')!)
+  await m.claim(plan)
+  expect(m.fixture().get(T)?.where).toEqual([second])
+})
+
+it('工具超时先核对，明确授权后才在同一会话续领', async () => {
+  const m = sparse()
+  const args = { task: T, confirmed: true, confirm_field: true }
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('关联超时') })
+  await expect(m.call('claim_todo', args)).rejects.toThrow()
+  await expect(m.call('claim_todo', args)).rejects.toThrow('retry_binding')
+  await expect(m.call('claim_todo', { ...args, retry_binding: true }, 'c2')).rejects.toThrow()
+  expect(writes(m)).toHaveLength(1)
+  await m.call('claim_todo', { ...args, retry_binding: true })
+  await m.call('claim_todo', args)
+  expect(writes(m)).toHaveLength(2)
+})
+
+it('忽略不使同版本未赋值详情失效，刷新仍强制核对', async () => {
+  const m = sparse()
+  m.fixture().set(CHILD, makeTask({ version: '202' }))
+  await m.page('list')
+  await m.page('ignore', { task: T })
+  const count = () => m.calls.filter(c => c.cmd === 'task tasks get').length
+  const before = count()
+  expect(await m.page('list')).toMatchObject({ rows: [{ guid: CHILD, stage: '待领取' }] })
+  expect(count()).toBe(before)
+  await m.page('list', { refresh: true })
+  expect(count()).toBeGreaterThan(before)
+})
+
+it.each(['本机', '外部'])('%s旧会话仅在新版任务、人工确认及两次复读后清除', async kind => {
+  const m = sparse()
+  const task = m.fixture().get(T)!
+  if (kind === '本机') await m.claim(await m.preview())
+  else task.session = '其他｜c1'
+  await m.page('detail', { task: T })
+  task.session = ''
+  expect(await m.page('detail', { task: T })).not.toHaveProperty('release')
+  task.version = '103'
+  const row = await m.page<Row>('detail', { task: T })
+  expect(row.release).toMatchObject({ version: '103' })
+  const args = { task: T, ...row.release }
+  await expect(m.page('confirm_released', args)).rejects.toThrow()
+  const before = writes(m).length
+  await m.page('confirm_released', { ...args, confirm: true })
+  expect(writes(m)).toHaveLength(before)
+  expect(await m.page('detail', { task: T })).toMatchObject({ stage: '待领取', verified: true })
+})
+
+it('确认旧关联时，第二次读取出现其他会话立即停止', async () => {
+  const m = sparse()
+  const task = m.fixture().get(T)!
+  task.session = '其他｜c1'
+  await m.page('detail', { task: T })
+  task.session = ''
+  task.version = '102'
+  let n = 0
+  m.inspect.detail = raw => {
+    if (++n === 1) delete raw.custom_fields
+    else raw.custom_fields = [{ guid: FIELD, text_value: '其他｜c2' }]
+    return raw
+  }
+  await expect(m.page('confirm_released', { task: T, holder: 'c1', version: '102', confirm: true })).rejects.toThrow('变化')
+  expect(n).toBe(2)
+  expect(writes(m)).toHaveLength(0)
+})
+
+it('会话读取子项补齐省略的摘要，已领取和可领取与页面一致', async () => {
+  const m = sparse()
+  m.fixture().set(CHILD, makeTask({ parent: T, version: '101', session: '旧会话｜c1' }))
+  expect(await m.call('read_todo', { task: T })).toMatchObject({ family: { tasks: [{ stage: '进行中', conversation: 'c1' }] } })
+})
+
+it.each(['换版本', '撤权限', '抢先领取'])('省略值的写入超时恢复仍拦截%s', async kind => {
+  const m = sparse()
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('关联超时') })
+  await expect(m.claim(await m.preview())).rejects.toThrow()
+  const verify = { task: T, verify: true }
+  await m.page('claim_status', verify)
+  await m.page('claim_status', verify)
+  const plan = await m.preview()
+  if (kind === '换版本') m.fixture().get(T)!.version = '105'
+  if (kind === '撤权限') m.fields.delete('L1')
+  if (kind === '抢先领取') m.fixture().get(T)!.session = '其他｜c2'
+  await expect(m.claim(plan, { retryBinding: true })).rejects.toThrow()
+  expect(writes(m)).toHaveLength(1)
+  expect(m.plugin.calls.filter(c => c.method === 'conversations.create')).toHaveLength(1)
 })

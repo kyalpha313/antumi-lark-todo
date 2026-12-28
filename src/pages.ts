@@ -39,14 +39,14 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       if (active && storage(context).get('v4:active') !== account.profile)
         throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
     })
-  const locked = async <T>(params: Params, context: PluginPageContext, action: (opened: Awaited<ReturnType<typeof open>>) => Promise<T>) => {
+  const locked = async <T>(params: Params, context: PluginPageContext, action: (opened: Awaited<ReturnType<typeof open>>) => Promise<T>, localOnly = false) => {
     const { account, task } = await open(params, context)
     return serial(context, scope(account.profile), async () => {
       const check = savedGuard(context, account, true)
       await check?.()
       try {
         return await action({ account, task, service: work(context, account, lark, transport, check), check })
-      } finally { invalidateViews(context, account.profile) }
+      } finally { invalidateViews(context, account.profile, localOnly) }
     })
   }
   const edit = async (params: Params, context: PluginPageContext, loadProjects = false) => {
@@ -183,6 +183,12 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       if (args.confirm !== true) throw new PluginError('请先确认补发开工消息')
       return locked(args, context, ({ service, task }) => service.retryStart(task()))
     },
+    async confirm_released(params, context) {
+      const args = values(params)
+      if (args.confirm !== true) throw new PluginError('请先核对飞书并确认关联已解除')
+      await locked(args, context, ({ service, task }) => service.confirmReleased(task(), field(args, 'holder'), field(args, 'version')))
+      return null
+    },
     async clear_claim_conflict(params, context) {
       const args = values(params)
       if (args.confirm !== true) throw new PluginError('请先确认清除本机的领取记录')
@@ -200,11 +206,11 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
     },
     async ignore(params, context) {
       const args = values(params)
-      return locked(args, context, ({ service, task }) => service.ignore(task(), taskIds(args.children)))
+      return locked(args, context, ({ service, task }) => service.ignore(task(), taskIds(args.children)), true)
     },
     async restore(params, context) {
       const args = values(params)
-      await locked(args, context, ({ service }) => service.restore(taskIds(args.tasks), typeof args.undo === 'string' ? args.undo : undefined))
+      await locked(args, context, ({ service }) => service.restore(taskIds(args.tasks), typeof args.undo === 'string' ? args.undo : undefined), true)
       return null
     },
     async open(params, context) {

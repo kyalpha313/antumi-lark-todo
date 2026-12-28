@@ -277,7 +277,10 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
       }
       for await (const rows of pageRows(request, () => signal.throwIfAborted())) {
         const found = rows.find(item => item?.guid === field)
-        if (found) return found.type === 'text'
+        if (found) {
+          if (found.type !== 'text') throw new Error('「Antumi 会话」应为文本字段，请在设置中检查字段类型')
+          return true
+        }
       }
       return false
     },

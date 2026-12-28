@@ -356,3 +356,62 @@ it('刷新中同档案保留已知状态，最终异常覆盖旧状态，切换�
   expect(duringRefresh(old, { ...pending, scope: 'other' }).rows[0]?.stage).toBe('待核实')
   expect(duringRefresh(old, { ...pending, profile: 'other' }).rows[0]?.stage).toBe('待核实')
 })
+
+it.each(['未配置', '未挂载'])('40 条任务字段%s，只按清单提示一次，领取直达连接', async kind => {
+  const first = account()
+  first.revision = 1
+  if (kind === '未配置') first.sessionField = ''
+  const made = setup({ first, listing: 'section', task: { version: '1', field: false }, pageSize: 50 })
+  made.fields.delete('L1')
+  for (let i = 1; i < 40; i++) made.fixture().set('77777777-2222-4333-8444-' + String(i).padStart(12, '0'), makeTask({ version: '42', field: false }))
+  const root = await mount((method, args) => made.page(method, args))
+  const count = (text: string) => [...root.walk()].filter(n => n.tag === 'button' && n.textContent === text).length
+  await vi.waitFor(() => expect(count('领取')).toBe(40), { timeout: 8000 })
+  expect(count('忽略')).toBe(40)
+  expect(count('查看状态')).toBe(0)
+  expect(count('去准备会话字段')).toBe(1)
+  await press(root, '领取')
+  await shows(root, '飞书档案')
+  await press(root, '清单一 · 准备Antumi 会话字段')
+  await shows(root, '确认飞书写入')
+  expect(made.calls.some(c => /custom_fields (add|create)/.test(c.cmd))).toBe(false)
+  await press(root, '确认')
+  await shows(root, '已找到「Antumi 会话」字段')
+  expect(made.fields.get('L1')?.some(field => field.name === 'Antumi 会话')).toBe(true)
+  expect(made.plugin.calls.some(c => c.method === 'conversations.create')).toBe(false)
+  expect(made.calls.some(c => c.cmd === 'task tasks patch')).toBe(false)
+})
+
+it('省略值关联超时后，在任务行核实并复用原会话，不重复建会话', async () => {
+  const made = setup({ listing: 'section', task: { version: '42' } })
+  made.inspect.detail = (task) => {
+    if (!task.custom_fields[0]?.text_value) delete task.custom_fields
+    return task
+  }
+  made.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('关联超时') })
+  const root = await mount(made.page)
+  const agree = () => {
+    for (const item of root.walk()) {
+      if (item.tag === 'input' && (item as Node & { type: string }).type === 'checkbox') {
+        Object.assign(item, { checked: true })
+        item.onchange?.()
+      }
+    }
+  }
+  await press(root, '领取')
+  await shows(root, '/work/a')
+  agree()
+  await press(root, '确认领取')
+  await shows(root, '打开会话')
+  await press(root, '核实领取')
+  await shows(root, '请再次核实')
+  await press(root, '核实领取')
+  await press(root, '继续原领取')
+  await shows(root, '确认复用原会话')
+  expect((await getButton(root, '重试领取')).disabled).toBe(true)
+  agree()
+  await press(root, '重试领取')
+  await vi.waitFor(() => expect(made.fixture().get(T)?.session).toContain('new-1'))
+  expect(made.plugin.calls.filter(c => c.method === 'conversations.create')).toHaveLength(1)
+  expect(made.calls.filter(c => c.cmd === 'task tasks patch')).toHaveLength(2)
+})

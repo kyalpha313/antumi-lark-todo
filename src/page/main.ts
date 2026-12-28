@@ -370,10 +370,28 @@ function start(host: PageHost, root: HTMLElement): void {
     await loadFamily(row.guid)
   }
 
+  function updateLocalRows(tasks: string[], ignored: boolean) {
+    revision++
+    loading = false
+    requested = undefined
+    cancelDetails()
+    for (const key of modeKeys) {
+      const board = boards[key]
+      if (!board) continue
+      if ((key === 'ignored') === ignored) delete boards[key]
+      else boards[key] = { ...board, rows: board.rows.filter(row => !tasks.includes(row.guid)) }
+    }
+    for (const task of tasks) details.delete(task)
+    families.clear()
+    familyRequests.clear()
+    familyStatus.clear()
+    familyBoards.clear()
+  }
+
   async function restore(tasks: string[], named: string | undefined, undo?: string) {
     try {
       await host.call('restore', { tasks, profile: named, undo })
-      if (named === profile) { switchTo(named!, true); say('已恢复'); await refresh(true) }
+      if (named === profile) { updateLocalRows(tasks, false); say('已恢复'); await refresh() }
     } catch (error) { if (named === profile) say(errorText('恢复失败', error)) }
   }
 
@@ -385,10 +403,10 @@ function start(host: PageHost, root: HTMLElement): void {
     try {
       const result = await host.call<{ tasks: string[]; undo: string }>('ignore', { profile: named, task: row.guid, children })
       if (named === profile) {
-        switchTo(named!, true)
+        updateLocalRows(result.tasks, true)
         say(result.tasks.length > 1 ? `已忽略 ${result.tasks.length} 条待办` : `已忽略「${row.title}」`,
           button('撤销', () => void restore(result.tasks, named, result.undo)))
-        await refresh(true)
+        await refresh()
       }
     } catch (error) { if (named === profile) say(errorText('忽略失败', error)) }
     finally { if (named === profile) { busy.delete(row.guid); draw() } }
@@ -482,6 +500,7 @@ function start(host: PageHost, root: HTMLElement): void {
   }
 
   async function claim(row: Row) {
+    if (row.prepareField && !row.pending) return settings('连接', profile, false, row.location?.list)
     const named = profile
     const key = claimKey(row.guid, named)
     if (claimBusy.has(key)) return
@@ -518,12 +537,11 @@ function start(host: PageHost, root: HTMLElement): void {
           void preview()
         })))
       }
-      if (plan?.originalOnly) {
-        if (plan.target) parts.push(element('p', '', '当前归属 ' + names(plan.target)))
-      } else if (initial.pending) {
+      if (initial.needsList) parts.push(element('p', 'sub', '子任务尚未加入清单。确认领取后会将此子任务加入所选清单，父任务保持不变。'))
+      if (initial.pending) {
         if (plan?.target) parts.push(element('p', '', `目标归属 ${names(plan.target)}`))
       } else {
-        const labelText = initial.original.length ? '请选择清单' : row.parent ? '沿用上级目录' : '请选择目标清单'
+        const labelText = initial.original.length ? '请选择清单' : row.parent && !initial.needsList ? '沿用上级目录' : '请选择目标清单'
         const candidateIds = new Set(options.map((list) => list.id))
         const unavailable: [string, string][] = target && !candidateIds.has(target.list) ? [[target.list, names(target)]] : []
         parts.push(label('清单', select([['', labelText], ...unavailable, ...options.map((list): [string, string] => [list.id, list.name])], target?.list ?? '', (value) => {
@@ -587,7 +605,7 @@ function start(host: PageHost, root: HTMLElement): void {
         })))
         if (plan.firstWrite) parts.push(label('确认把会话关联写入飞书。有权查看该字段的人可见会话标题和 ID。', check(agreed, (value) => { agreed = value; updateButton() })))
       } else if (plan) {
-        parts.push(element('p', 'sub', '请选择有工作目录的清单和分组。'), button('去设置目录', () => { popup.node.close(); void settings() }))
+        parts.push(element('p', 'sub', '请选择有工作目录的清单和分组。'), button('去设置目录', () => { popup.node.close(); void settings('清单与目录') }))
       }
       details.replaceChildren(...parts)
       updateButton()
@@ -711,7 +729,7 @@ function start(host: PageHost, root: HTMLElement): void {
         add('核实领取', () => void inspectClaim(row))
       else if (outcome.kind === 'failed') add(row.pending ? '继续原领取' : '重试领取', () => void claim(row))
     } else if (row.ignored) actions.append(button('恢复', () => void restore([row.guid], profile)))
-    else if (row.pending || row.stage === '待领取' && row.verified && row.groupKnown && !stale) {
+    else if (row.pending || row.stage === '待领取' && row.groupKnown && !stale) {
       if (!row.conversation || row.pending) actions.append(button(row.pending ? '重试领取' : '领取', () => void claim(row)))
       if (row.pending && row.conversation && !row.conversation.gone) actions.append(button('打开会话', () => void openChat(row)))
       if (!row.pending) {
@@ -722,6 +740,29 @@ function start(host: PageHost, root: HTMLElement): void {
       }
     } else if (row.conversation?.gone) actions.append(element('span', 'sub', `会话 ${row.conversation.title}`))
     else if (row.conversation) actions.append(button('打开会话', () => void openChat(row)))
+    if (!writeAccess && !stale && row.release && !row.pending) {
+      const release = row.release
+      actions.append(button('确认已解除关联', () => {
+        const named = profile
+        const popup = dialog('确认已解除关联')
+        popup.body.append(element('p', '', '请先确认飞书中此任务的「Antumi 会话」已清空。确认后仅更新本机记录，保留原会话和飞书任务。'))
+        const confirm = button('已在飞书确认', () => {
+          if (profile !== named || confirm.disabled) return
+          confirm.disabled = true
+          void host.call('confirm_released', { profile: named, task: row.guid, ...release, confirm: true }).then(() => {
+            popup.node.close()
+            if (profile === named) {
+              feedback.delete(claimKey(row.guid, named))
+              saveState()
+              switchTo(named!, true)
+              void refresh(true)
+            }
+          }, (error: unknown) => { popup.status.textContent = reason(error); confirm.disabled = false })
+        }, 'primary')
+        popup.actions(confirm)
+        present(popup)
+      }))
+    }
     const titleOwner = row.claimOwner ?? row.conversation?.id
     if (!writeAccess && row.titleNotice && titleOwner) {
       main.append(element('div', 'sub', row.titleNotice))
@@ -814,6 +855,10 @@ function start(host: PageHost, root: HTMLElement): void {
         updateFold()
         if (focusedList === section.key) restoreFocus = control
         heading.append(control)
+        if (section.groups.some(group => group.rows.some(row => row.prepareField && !row.ignored))) {
+          groups.append(element('p', 'sub', '首次领取前，请在「连接」中准备会话字段。'),
+            button('去准备会话字段', () => void settings('连接', profile, false, section.id), 'bare'))
+        }
         for (const group of section.groups) {
           if (group.name) groups.append(element('h3', '', group.name))
           const ul = element('ul')
@@ -831,7 +876,7 @@ function start(host: PageHost, root: HTMLElement): void {
     if (scroller && position !== undefined) scroller.scrollTop = position
   }
 
-  async function settings(initial?: '连接' | '清单与目录' | '工作方式', selectedProfile?: string, expectImport = false) {
+  async function settings(initial?: '连接' | '清单与目录' | '工作方式', selectedProfile?: string, expectImport = false, prepareList?: string) {
     const popup = dialog('设置')
     popup.node.classList.add('settings-dialog')
     const tabs = ['连接', '清单与目录', '工作方式'] as const
@@ -1205,6 +1250,10 @@ function start(host: PageHost, root: HTMLElement): void {
           parts.push(find)
         }
         else parts.push(element('p', 'sub', '保存档案后可查找会话字段。'))
+        if (prepareList && selectedProfile === named && current.revision && !blocked) {
+          const target = current.lists.find(list => list.id === prepareList && !list.hidden && !list.missing)
+          if (target) parts.push(fieldButton(current, target, 'session'))
+        }
         if (current.legacySource) parts.push(legacyReview(current))
       }
       return parts

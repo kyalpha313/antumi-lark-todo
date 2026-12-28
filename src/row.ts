@@ -26,6 +26,8 @@ export type ClaimFeedback = {
 }
 export type Row = {
   statusReason?: string
+  prepareField?: boolean
+  release?: { holder: string; version: string }
   guid: string; title: string; url: string | null; due: string | null; completedAt: number | null
   where: Membership[]; location: Membership | null; parent: string | null; children: number | null
   observed?: number
@@ -43,7 +45,8 @@ export type AgentChoice = {
 export type AgentCatalog = { choices: AgentChoice[]; error: string }
 export type Settings = { active: string; profiles: string[]; account: Account; projects: string[]; legacy: Account | null; legacyProblem: string; preferencesProblem?: string; archiveProblem?: string; numberingProblems: { task: string; reason: string }[] }
 export type ClaimPreview = {
-  originalOnly?: boolean
+  needsList?: boolean
+  inferredVersion?: string
   token: string; path: string | null; agent: string; agentLabel: string; agentError: string; start: boolean
   original: Membership[]; source: Membership | null; target: Membership | null
   pending: boolean; firstWrite: boolean; sessionReady: boolean; numberWrite: boolean; oldNumberComment: string | null
