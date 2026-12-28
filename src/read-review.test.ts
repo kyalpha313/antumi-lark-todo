@@ -129,7 +129,9 @@ it('补读未列出的 pending 超出预算时保留部分状态，不显示成�
   made.fixture().get(T)!.where = []
   made.local.set('v4:profile:fixture:pending:' + T, { creating: true })
   made.limits.push({ cmd: 'task tasks get', remaining: 1, error: new BudgetError(true) })
-  expect(await made.page('list', open)).toMatchObject({ partial: true, rows: [], warning: { message: expect.stringContaining('接近插件时限') } })
+  const board = await made.page<Board>('list', open)
+  expect(board).toMatchObject({ partial: true, rows: [], warning: { message: expect.stringContaining('列表同步超时') } })
+  expect(board.warning?.message).not.toContain('继续处理剩余任务')
 })
 
 it('种子和按需查询按相同可见范围过滤已换到隐藏清单的子项', async () => {

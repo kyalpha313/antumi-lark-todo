@@ -6,6 +6,8 @@
 
 ## 已发布
 
+- [0.4.2 · 恢复待办领取与列表分批同步](docs/releases/v0.4.2.md) · [#15](https://github.com/kyalpha313/antumi-lark-todo/issues/15)
+
 - [0.4.1 · 加快待办加载、精简设置与恢复升级后写入](docs/releases/v0.4.1.md) · [#8](https://github.com/kyalpha313/antumi-lark-todo/issues/8) · [#9](https://github.com/kyalpha313/antumi-lark-todo/issues/9) · [#10](https://github.com/kyalpha313/antumi-lark-todo/issues/10) · [#11](https://github.com/kyalpha313/antumi-lark-todo/issues/11) · [#12](https://github.com/kyalpha313/antumi-lark-todo/issues/12) · [#13](https://github.com/kyalpha313/antumi-lark-todo/issues/13)
 
 - [0.4.0 · 首次设置、任务协作与升级兼容](docs/releases/v0.4.0.md) · [协作流程 #3](https://github.com/kyalpha313/antumi-lark-todo/issues/3) · [插件功能 #4](https://github.com/kyalpha313/antumi-lark-todo/issues/4)

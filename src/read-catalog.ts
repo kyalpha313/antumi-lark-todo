@@ -1,11 +1,12 @@
 import { mergeCatalog, scope, type Context } from './config.js'
+import type { listBatch } from './list-batch.js'
 import { problemText } from './view-projection.js'
 import { isLimit } from './rate.js'
 import type { Account, Directory } from './row.js'
 import { storage } from './storage.js'
 import { limited, type Task, type taskApi } from './todos.js'
 
-export async function readCatalog(context: Context, account: Account, api: ReturnType<typeof taskApi>, tasks: Task[], refresh: boolean) {
+export async function readCatalog(context: Context, account: Account, api: ReturnType<typeof taskApi>, tasks: Task[], refresh: boolean, batch?: ReturnType<typeof listBatch>) {
   const { lists, profile, revision, legacySource } = account
   const local = storage(context)
   const key = scope(profile) + 'read-groups:'
@@ -24,10 +25,13 @@ export async function readCatalog(context: Context, account: Account, api: Retur
     const known = previous ? previous.groups : list.groups.filter((group) => !group.missing)
     const missing = [...groupIds.get(list.id) ?? []].some((id) => !known.some((group) => group.id === id))
     let groups = previous?.groups
-    if (refresh || missing && (!previous || Date.now() - previous.at >= 2500)) {
+    const fetched = previous && batch?.groups.includes(list.id)
+    if (!fetched && (refresh || missing && (!previous || Date.now() - previous.at >= 2500))) {
+      if (batch && !batch.reserve()) return list
       try {
         const at = Date.now()
         groups = await api.groups(list.id)
+        batch?.groups.push(list.id)
         const loaded = { revision, ...(legacySource ? { legacySource } : {}), at, groups }
         const newest = local.update(key + list.id, (value) => {
           const prior = value as Entry | undefined
