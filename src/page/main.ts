@@ -111,6 +111,13 @@ function start(host: PageHost, root: HTMLElement): void {
   let cooldownTimer: ReturnType<typeof setTimeout> | undefined
   let debounce: ReturnType<typeof setTimeout> | undefined
   const details = new Map<string, Row>()
+  const reading = new Set<string>()
+  const detailMessages = new Map<string, string>()
+  function cancelDetails() {
+    reading.clear()
+    detailMessages.clear()
+    rowRequests.invalidate()
+  }
   let catalog: Directory[] = []
   let writeAccess: WriteAccess | undefined
 
@@ -121,7 +128,7 @@ function start(host: PageHost, root: HTMLElement): void {
   filters.setAttribute('aria-label', '待办操作')
   const modes = modeKeys.map((value) => button(keys[value], () => {
     if (mode !== value) {
-      rowRequests.invalidate()
+      cancelDetails()
       familyRequests.clear()
       for (const [task, status] of familyStatus) if (status.loading) familyStatus.delete(task)
       mode = value
@@ -159,7 +166,7 @@ function start(host: PageHost, root: HTMLElement): void {
     familyStatus.clear()
     familyRequests.clear()
     familyBoards.clear()
-    rowRequests.invalidate()
+    cancelDetails()
     details.clear()
     requested = undefined
     expanded.clear()
@@ -184,6 +191,7 @@ function start(host: PageHost, root: HTMLElement): void {
     requested = { mode: wanted, profile: named, at: Date.now() }
     loading = true
     failure = ''
+    detailMessages.clear()
     draw()
     let poll: ReturnType<typeof setTimeout> | undefined
     let polling = false
@@ -206,7 +214,7 @@ function start(host: PageHost, root: HTMLElement): void {
         familyBoards.clear()
         familyStatus.clear()
         familyRequests.clear()
-        rowRequests.invalidate()
+        cancelDetails()
       }
       catalog = next.lists
       boards[wanted] = next
@@ -232,17 +240,28 @@ function start(host: PageHost, root: HTMLElement): void {
         familyBoards.clear()
         familyStatus.clear()
         familyRequests.clear()
-        rowRequests.invalidate()
+        cancelDetails()
         draw()
       }
       const cooling = snapshot?.stale ?? snapshot?.warning
       if (cooling?.retryAt && cooling.retryAt > Date.now()) { failure = cooling.message; return }
       polling = !snapshot?.syncedAt
       if (polling) poll = setTimeout(() => void progress(), 200)
-      const next = await host.call<BoardReply>('list', { ...args(), refresh: retry })
+      let next = await host.call<BoardReply>('list', { ...args(), refresh: retry })
       if (!current()) return
       polling = false
       accept(next)
+      const batches = new Set<string>()
+      while (!('loadError' in next) && next.nextBatch && !next.stale && !next.warning) {
+        if (batches.has(next.nextBatch) || batches.size >= 100) {
+          failure = '同步已暂停，已保留当前结果。请刷新待办。'
+          return
+        }
+        batches.add(next.nextBatch)
+        next = await host.call<BoardReply>('list', { ...args(), nextBatch: next.nextBatch })
+        if (!current()) return
+        accept(next)
+      }
       if ('loadError' in next) return
       for (const row of next.rows) {
         const key = claimKey(row.guid, next.profile)
@@ -294,14 +313,30 @@ function start(host: PageHost, root: HTMLElement): void {
   }
 
   async function readDetail(row: Row) {
+    if (reading.has(row.guid)) return
+    reading.add(row.guid)
+    detailMessages.delete(row.guid)
+    draw()
     const named = profile
     const view = mode
     const current = rowRequests.begin('detail:' + row.guid)
     try {
       const result = await host.call<Row>('detail', { profile: named, task: row.guid })
-      if (current() && profile === named && mode === view) details.set(result.guid, result)
-    } catch (error) { if (current() && profile === named && mode === view) say(errorText('读取任务详情失败', error)) }
-    finally { if (current() && profile === named && mode === view) draw() }
+      if (!current() || profile !== named || mode !== view) return
+      details.set(result.guid, result)
+      const message = result.completedAt ? '已核实 · 已完成'
+        : !result.groupKnown ? '任务归属不完整，请核对飞书分组后刷新清单。'
+        : result.reviewClaim ? '飞书未返回会话字段。请点「核实并领取」，核对原任务。'
+        : result.stage === '待核实' ? '未能确认任务状态或会话关联。请在飞书检查任务和「Antumi 会话」字段的访问权限。'
+        : '已核实 · ' + result.stage
+      detailMessages.set(row.guid, message)
+      if (view === 'open' && result.completedAt) say('此任务已完成，已从未完成列表移除。')
+    } catch (error) {
+      if (current() && profile === named && mode === view)
+        detailMessages.set(row.guid, errorText('核实失败', error) + '。稍后可重试「查看状态」。')
+    } finally {
+      if (current() && profile === named && mode === view) { reading.delete(row.guid); draw() }
+    }
   }
 
   function loadFamily(guid: string, named = profile, refresh = false): Promise<void> {
@@ -463,6 +498,7 @@ function start(host: PageHost, root: HTMLElement): void {
     let plan: ClaimPreview | undefined
     let submitting = false
     let agreed = false
+    let confirmEmpty = false
     let existing = ''
     let skipComment = false
     let retryBinding = false
@@ -484,7 +520,15 @@ function start(host: PageHost, root: HTMLElement): void {
           void preview()
         })))
       }
-      if (initial.pending) {
+      if (plan?.reviewClaim) {
+        parts.push(element('p', '', '在原清单和分组领取。飞书未返回会话字段，请先打开原任务核对。若字段不可见或已有内容，请取消领取。'))
+        const url = openableTaskUrl(row.url)
+        if (url) parts.push(button('在飞书查看任务', () => host.open(url)))
+        parts.push(label('我已在飞书确认「Antumi 会话」字段可见且为空', check(confirmEmpty, value => {
+          confirmEmpty = value
+          updateButton()
+        })))
+      } else if (initial.pending) {
         if (plan?.target) parts.push(element('p', '', `目标归属 ${names(plan.target)}`))
       } else {
         const labelText = initial.original.length ? '请选择清单' : row.parent ? '沿用上级目录' : '请选择目标清单'
@@ -556,11 +600,12 @@ function start(host: PageHost, root: HTMLElement): void {
       details.replaceChildren(...parts)
       updateButton()
     }
-    const updateButton = () => { confirm.disabled = submitting || !plan?.path || !plan.sessionReady || Boolean(plan.agentError || plan.conflict) || (plan.firstWrite && !agreed) || (plan.retryBinding === true && !retryBinding) || (plan.recovery !== null && !existing); confirm.textContent = submitting ? '领取中…' : initial?.pending ? '重试领取' : '确认领取' }
+    const updateButton = () => { confirm.disabled = submitting || !plan?.path || !plan.sessionReady || Boolean(plan.agentError || plan.conflict) || (plan.reviewClaim === true && !confirmEmpty) || (plan.firstWrite && !agreed) || (plan.retryBinding === true && !retryBinding) || (plan.recovery !== null && !existing); confirm.textContent = submitting ? '领取中…' : initial?.pending ? '重试领取' : '确认领取' }
     async function preview(first = false) {
       const mine = ++request
       plan = undefined
       agreed = false
+      confirmEmpty = false
       retryBinding = false
       retryPreview.hidden = true
       popup.status.textContent = '正在核对飞书归属…'
@@ -588,7 +633,7 @@ function start(host: PageHost, root: HTMLElement): void {
       popup.busy(true)
       updateButton()
       try {
-        const made = await host.call<Claimed>('claim', { profile: named, task: row.guid, source: plan.source, target: plan.target, token: plan.token, confirm: agreed, skipComment, retryBinding, ...(existing ? { existing } : {}) })
+        const made = await host.call<Claimed>('claim', { profile: named, task: row.guid, source: plan.source, target: plan.target, token: plan.token, confirm: agreed, confirmEmpty, skipComment, retryBinding, ...(existing ? { existing } : {}) })
         setFeedback(key, made.feedback ?? { kind: 'linked', stage: '已关联', conversation: made.conversation,
           title: made.title, message: made.problem ?? '已关联原会话', version: row.claimVersion })
       } catch (error) {
@@ -639,7 +684,18 @@ function start(host: PageHost, root: HTMLElement): void {
     }
     const waiting = row.conversation?.waiting === true && row.stage !== '已完成'
     const actions = element('div', 'action')
-    if (!row.ignored && (stale || row.stage === '待核实' || !row.groupKnown || !row.url)) actions.append(button(busy.has(row.guid) ? '读取中…' : '查看状态', () => void readDetail(row), 'bare'))
+    const checking = reading.has(row.guid)
+    const message = detailMessages.get(row.guid)
+    if (message && (!details.has(row.guid) || details.get(row.guid) === row)) {
+      const status = element('div', 'sub', message)
+      status.setAttribute('role', 'status')
+      main.append(status)
+    }
+    if (!row.ignored && (checking || stale || row.stage === '待核实' || !row.groupKnown || !row.url)) {
+      const detail = button(checking ? '核实中…' : '查看状态', () => void readDetail(row), 'bare')
+      detail.disabled = checking
+      actions.append(detail)
+    }
     if (writeAccess) {
       if (row.conversation && !row.conversation.gone) actions.append(button('打开会话', () => void openChat(row)))
     } else if (outcome) {
@@ -663,6 +719,8 @@ function start(host: PageHost, root: HTMLElement): void {
         add('核实领取', () => void inspectClaim(row))
       else if (outcome.kind === 'failed') add(row.pending ? '继续原领取' : '重试领取', () => void claim(row))
     } else if (row.ignored) actions.append(button('恢复', () => void restore([row.guid], profile)))
+    else if (row.reviewClaim && !row.pending && !row.conversation && row.groupKnown && !checking)
+      actions.append(button('核实并领取', () => void claim(row)))
     else if (row.pending || row.stage === '待领取' && row.verified && row.groupKnown && !stale) {
       if (!row.conversation || row.pending) actions.append(button(row.pending ? '重试领取' : '领取', () => void claim(row)))
       if (row.pending && row.conversation && !row.conversation.gone) actions.append(button('打开会话', () => void openChat(row)))
@@ -729,7 +787,7 @@ function start(host: PageHost, root: HTMLElement): void {
     }
     if (loading || board?.partial || board?.syncedAt) {
       const sync = element('p', 'sub', [
-        loading ? '正在同步飞书任务…' : board?.partial ? '任务总数待核实' : '',
+        loading ? board?.nextBatch ? '正在分批核实任务，可先处理已显示的任务…' : '正在同步飞书任务…' : board?.partial ? '任务总数待核实' : '',
         board?.syncedAt ? `上次同步成功 ${new Date(board.syncedAt).toLocaleString()}` : ''
       ].filter(Boolean).join(' · '))
       sync.setAttribute('role', 'status')

@@ -1,6 +1,7 @@
 import { PluginError } from '@antumi/plugin-sdk'
 import { BudgetError } from './budget.js'
 import type { Json, Lark } from './lark.js'
+import { YIELD_LIST, type listBatch } from './list-batch.js'
 import type { Membership } from './row.js'
 
 const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -106,6 +107,7 @@ function normalize(task: Json, guid: string, detail: boolean, fallback = new Map
   const membership = membershipEvidence(task, fallback, detail)
   return {
     guid, version: taskVersion(task.updated_at),
+    fieldsOmitted: detail && task.guid === guid && !Object.hasOwn(task, 'custom_fields'),
     exact: detail, detail: detail || (Array.isArray(task.tasklists) && Array.isArray(task.custom_fields)),
     ...membership, assigneesKnown: Array.isArray(task.members), groupKnown: membership.where.length === membership.knownGroups.length && (membership.where.length > 0 || membership.membershipsKnown),
     hasFields: detail || Array.isArray(task.custom_fields), fieldsReported: Array.isArray(task.custom_fields), completionKnown: completionKnown(task),
@@ -127,12 +129,13 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
     signal.throwIfAborted()
     return run([...args, '--profile', profile, '--as', 'user'], signal)
   }
-  async function* pageRows(request: (params: Json) => Promise<Json>, before?: () => void) {
+  async function* pageRows(request: (params: Json) => Promise<Json | typeof YIELD_LIST>, before?: () => void) {
     const seen = new Set<string>()
     let token: string | undefined
     do {
       before?.()
       const page = await request({ page_size: 50, ...(token ? { page_token: token } : {}) })
+      if (page === YIELD_LIST) return // The list batch has yielded before the next request.
       if (before && (!Array.isArray(page.items) || typeof page.has_more !== 'boolean')) throw new PluginError('飞书未提供可核实的分页范围')
       if (!Array.isArray(page.items) && (!Object.hasOwn(page, 'has_more') || page.items != null)) throw new PluginError('飞书返回的分页数据不完整，请重试')
       yield items(page.items)
@@ -162,13 +165,15 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
     if (!idOf(group.guid) || typeof group.name !== 'string') throw new PluginError('飞书返回了缺少 ID 或名称的分组')
     return { id: String(group.guid), name: group.name as string, default: group.is_default === true }
   })
-  const listTasks = async (lists: string[], completed: boolean, publish?: (snapshot: () => Task[]) => Promise<void>) => {
+  const listTasks = async (lists: string[], completed: boolean, publish?: (snapshot: () => Task[]) => Promise<void>, batch?: ReturnType<typeof listBatch>) => {
     const unique = new Map<string, { raw: Json; version: string | null; places: Map<string, string | null | undefined>; direct: Map<string, string | null | undefined>; fields: Map<string, Json | null> }>()
     const all = () => [...unique].map(([guid, { raw, version, places, direct, fields }]) =>
       normalize({ ...raw, updated_at: version, tasklists: [...places].map(([tasklist_guid, section_guid]) => ({ tasklist_guid, section_guid })),
         custom_fields: [...fields.values()].filter((field) => field !== null) }, guid, false, direct))
     await limited(lists, async (list) => {
-      for await (const rows of pageRows(listRequest(list, completed), () => undefined)) {
+      const read = listRequest(list, completed)
+      const request = (params: Json) => batch ? batch.page(list, params, () => read(params)) : read(params)
+      for await (const rows of pageRows(request, () => undefined)) {
         for (const raw of rows) {
           const guid = maybeGuid(raw.guid)
           if (!guid) throw new PluginError('飞书任务列表缺少任务 GUID')

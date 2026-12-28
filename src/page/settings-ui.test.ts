@@ -252,3 +252,72 @@ it('范围未核实的空快照不显示没有待办', async () => {
   await shows(root, '任务总数待核实')
   expect(root.textContent).not.toContain('没有未完成的待办')
 })
+
+it('省略字段的任务可逐条核实，核对前禁用提交，核对后只关联一次', async () => {
+  const made = setup({ listing: 'section', task: { version: '42' } })
+  made.inspect.detail = (task) => {
+    if (!task.custom_fields[0]?.text_value) delete task.custom_fields
+    return task
+  }
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let reads = 0
+  const root = await mount(async (method, args) => {
+    if (method === 'detail') { reads++; await gate }
+    return made.page(method, args)
+  })
+  await shows(root, '上次同步成功')
+  const before = await getButton(root, '查看状态')
+  before.click()
+  before.click()
+  expect((await getButton(root, '核实中…')).disabled).toBe(true)
+  release()
+  await shows(root, '飞书未返回会话字段')
+  expect(reads).toBe(1)
+  await press(root, '核实并领取')
+  await shows(root, '我已在飞书确认')
+  const submit = await getButton(root, '确认领取')
+  expect(submit.disabled).toBe(true)
+  for (const item of root.walk()) {
+    if (item.tag === 'input' && (item as Node & { type: string }).type === 'checkbox') {
+      Object.assign(item, { checked: true })
+      item.onchange?.()
+    }
+  }
+  submit.click()
+  await shows(root, '打开会话')
+  await vi.waitFor(() => expect(root.textContent).not.toContain('正在同步飞书任务'))
+  expect(made.calls.filter(c => c.cmd === 'task tasks patch')).toHaveLength(1)
+})
+it('浏览页自动续读，首批能操作，完成后才显示总数', async () => {
+  const made = setup({ listing: 'section', pageSize: 50 })
+  for (let i = 1; i < 40; i++) made.fixture().set('77777777-2222-4333-8444-' + String(i).padStart(12, '0'), makeTask())
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const batches: unknown[] = []
+  const root = await mount(async (method, args) => {
+    if (method === 'list' && args?.nextBatch) { batches.push(args.nextBatch); await gate }
+    return made.page(method, args)
+  })
+  try {
+    await shows(root, '正在分批核实任务')
+    expect(root.textContent).toContain('清单一—')
+    expect((await getButton(root, '领取')).disabled).toBe(false)
+  } finally { release() }
+  await vi.waitFor(() => expect(root.textContent).toContain('上次同步成功'), { timeout: 5000 })
+  expect(root.textContent).toContain('清单一40')
+  expect(root.textContent).not.toContain('待核实')
+  expect(new Set(batches).size).toBe(2)
+})
+it('单条详情失败时在原行显示原因和重试操作', async () => {
+  const made = setup({ listing: 'section' })
+  made.detailFieldsOmitted.add(T)
+  const root = await mount(async (method, args) => {
+    if (method === 'detail') throw new Error('403 无读取权限')
+    return made.page(method, args)
+  })
+  await shows(root, '上次同步成功')
+  await press(root, '查看状态')
+  await shows(root, '403 无读取权限')
+  expect((await getButton(root, '查看状态')).disabled).toBe(false)
+})

@@ -31,7 +31,7 @@ function displayEvidence(task: Task, account: Account) {
       if (id && Number.isSafeInteger(number) && number > 0) fields.push({ guid: id, number_value: number })
     }
   }
-  return { guid, version, exact, detail, where, knownGroups, membershipsKnown, groupKnown, hasFields, fieldsReported,
+  return { fieldsOmitted: task.fieldsOmitted, guid, version, exact, detail, where, knownGroups, membershipsKnown, groupKnown, hasFields, fieldsReported,
     completionKnown, titleKnown, title, completedAt, url, urlKnown, parent, parentKnown, children, due, fields }
 }
 

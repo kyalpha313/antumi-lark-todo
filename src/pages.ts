@@ -1,7 +1,7 @@
 import { PluginError, type PluginPages, type PluginPageContext } from '@antumi/plugin-sdk'
 import { agentCatalog } from './agents.js'
 import { BudgetError, withBudget } from './budget.js'
-import { assertView, boardRead, boardSnapshot, familyRead, invalidateViews, VIEW_CHANGED } from './reads.js'
+import { assertView, boardRead, boardSnapshot, familyRead, invalidateViews, listError, VIEW_CHANGED } from './reads.js'
 import { coolingOff, regulatedLark, type Transport } from './rate.js'
 import { serial, storage } from './storage.js'
 import { activeAccount, assertLegacySource, checkSaved, profileName, refreshLists, savedAccount, saveSettings, scope, settingsView, storeAccount, writeAccess } from './config.js'
@@ -79,11 +79,13 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const mode: Mode = args.mode === 'ignored' ? 'ignored' : args.mode === 'done' || args.done === true ? 'done' : 'open'
       const { account, service } = await open(args, context)
       const signature = viewScope(context, account)
+      const token = typeof args.nextBatch === 'string' && args.nextBatch ? args.nextBatch : undefined
+      const refresh = args.refresh === true
       const board = args.snapshot === true ? boardSnapshot(context, account, mode) :
-        await boardRead(context, account, mode, (publish) => service.board(mode, publish, args.refresh === true), args.refresh === true)
+        await boardRead(context, account, mode, (publish) => service.board(mode, publish, refresh, token), refresh, token)
           .catch((error: unknown) => {
             if (!account.legacySource) throw error
-            return { profile: account.profile, loadError: problem(error) }
+            return { profile: account.profile, loadError: listError(error) }
           })
       if (!board || 'loadError' in board) {
         await validateRead(context, account, signature)
@@ -162,7 +164,7 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const args = values(params)
       return locked(args, context, ({ service, task }) => service.claimPage(task(), {
         token: field(args, 'token'), source: membership(args.source), target: membership(args.target), confirm: args.confirm === true,
-        skipComment: args.skipComment === true, retryBinding: args.retryBinding === true, ...(typeof args.existing === 'string' ? { existing: args.existing } : {})
+        confirmEmpty: args.confirmEmpty === true, skipComment: args.skipComment === true, retryBinding: args.retryBinding === true, ...(typeof args.existing === 'string' ? { existing: args.existing } : {})
       }))
     },
     async claim_status(params, context) {
@@ -262,6 +264,10 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
   return { todos: Object.fromEntries(Object.entries(handlers).map(([method, fn]) => [method, async (params: unknown, original: PluginPageContext) => {
     const context = withBudget(original, 25_000)
     try { return await fn(params, context) } catch (error) {
+      if (method === 'list' && !original.signal.aborted && (error instanceof BudgetError || context.signal.aborted)) {
+        const profile = values(params).profile ?? storage(context).get('v4:active')
+        throw (typeof profile === 'string' ? coolingOff(context, profile) : undefined) ?? new PluginError(listError(new BudgetError()))
+      }
       if (context.signal.aborted && !original.signal.aborted && (error as Error)?.name?.match(/AbortError|TimeoutError/)) {
         const profile = values(params).profile ?? storage(context).get('v4:active')
         throw (typeof profile === 'string' ? coolingOff(context, profile) : undefined) ?? new BudgetError()

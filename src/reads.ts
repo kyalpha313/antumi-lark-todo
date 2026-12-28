@@ -7,6 +7,11 @@ import type { Account, Board, Family, Mode, Row } from './row.js'
 
 export { invalidateViews } from './view-evidence.js'
 
+export function listError(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error)
+  return /接近插件时限|timeout|timed out|飞书没有及时响应/i.test(message)
+    ? '列表同步超时，部分任务还未核实。请稍后刷新。' : message
+}
 const VIEW_TTL = 2500
 export const VIEW_CHANGED = '待办范围已变化，请重新读取'
 const boardKey = (profile: string, mode: Mode) => scope(profile) + 'read-board:' + mode
@@ -39,7 +44,7 @@ export function boardSnapshot(context: Context, account: Account, mode: Mode): B
   const usable = snapshot?.scope === signature ? snapshot : progress?.scope === signature ? progress : priorBoard(context, account, mode)
   if (failure?.scope === signature && failure.at > (usable?.at ?? 0)) {
     const retryAt = failure.retryAt
-    const message = retryAt ? new LimitError(failure.source, undefined, retryAt).message : failure.source
+    const message = retryAt ? new LimitError(failure.source, undefined, retryAt).message : listError(failure.source)
     if (usable) return { ...usable.board, stale: { message, retryAt } }
     if (retryAt && retryAt > Date.now()) return { profile: account.profile, scope: signature, lists: account.lists, rows: [],
       recent: account.prefs.recent, zone: account.prefs.zone, partial: true, stale: { message, retryAt } }
@@ -90,7 +95,7 @@ function fallback(context: Context, account: Account, mode: Mode, previous: Boar
 
 export async function boardRead(context: Context, account: Account, mode: Mode, load: (
   publish: (board: Board) => Promise<void>
-) => Promise<{ board: Board; families?: Record<string, Family> }>, refresh = false): Promise<Board> {
+) => Promise<{ board: Board; families?: Record<string, Family> }>, refresh = false, token?: string): Promise<Board> {
   const { profile } = account
   const key = boardKey(profile, mode)
   const local = storage(context)
@@ -103,7 +108,11 @@ export async function boardRead(context: Context, account: Account, mode: Mode, 
     const previous = local.get(key) as Snapshot | undefined
     const savedFailure = local.get(key + ':failure') as ReadFailure | undefined
     const recent = previous?.scope === signature && Date.now() - previous.at < VIEW_TTL
-    if (recent && (!refresh || previous.at !== entered?.at)) return previous.board
+    if (token && (previous?.scope !== signature || previous.board.nextBatch !== token)) {
+      if (previous?.scope === signature) return previous.board
+      throw new PluginError(VIEW_CHANGED)
+    }
+    if (!token && recent && (!refresh || previous.at !== entered?.at)) return previous.board
     const publish = async (board: Board) => {
       await assertView(context, account, signature)
       local.set(key + ':progress', { scope: signature, at: Date.now(), board: { ...board, scope: signature, partial: true } })
@@ -130,7 +139,7 @@ export async function boardRead(context: Context, account: Account, mode: Mode, 
     } catch (error) {
       const current = await savedAccount(context, profile) ?? account
       if (viewScope(context, current) !== signature) throw new PluginError(VIEW_CHANGED)
-      const message = error instanceof Error ? error.message : String(error)
+      const message = listError(error)
       const retryAt = isLimit(error) ? error.retryAt : undefined
       const progress = local.get(key + ':progress') as Snapshot | undefined
       local.set(key + ':failure', { scope: signature, at: Date.now(), source: isLimit(error) ? error.source : message, ...(retryAt ? { retryAt } : {}) })
