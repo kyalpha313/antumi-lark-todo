@@ -4,11 +4,9 @@
 
 <!-- 用户可见的变化按「新功能」「改进」「修复」分组，每条说明使用效果并链接原单。发布时移入对应版本说明。 -->
 
-### 修复
-
-- 飞书省略未赋值的会话字段时，插件自动检查字段和归属，符合条件的任务可直接领取或忽略。字段准备后自动刷新，子任务可选清单后领取。写入超时后即使任务被编辑，也可在归属不变时重新核实并复用原会话。忽略和恢复时保留同一范围内的其他任务。[#17](https://github.com/kyalpha313/antumi-lark-todo/issues/17)
-
 ## 已发布
+
+- [0.4.3 · 恢复待办状态与直接领取](docs/releases/v0.4.3.md) · [#17](https://github.com/kyalpha313/antumi-lark-todo/issues/17)
 
 - [0.4.2 · 恢复待办领取与列表分批同步](docs/releases/v0.4.2.md) · [#15](https://github.com/kyalpha313/antumi-lark-todo/issues/15)
 
