@@ -640,6 +640,8 @@ function start(host: PageHost, root: HTMLElement): void {
     }
     async function submit() {
       if (!plan?.path || submitting || named !== profile) return
+      const { source, target } = plan
+      let keepRows = false
       submitting = true
       popup.busy(true)
       updateButton()
@@ -647,6 +649,9 @@ function start(host: PageHost, root: HTMLElement): void {
         const made = await host.call<Claimed>('claim', { profile: named, task: row.guid, source: plan.source, target: plan.target, token: plan.token, confirm: agreed, skipComment, retryBinding, ...(existing ? { existing } : {}) })
         setFeedback(key, made.feedback ?? { kind: 'linked', stage: '已关联', conversation: made.conversation,
           title: made.title, message: made.problem ?? '已关联原会话', version: row.claimVersion })
+        // An in-place claim invalidates the snapshot, but the confirmed conversation is already usable.
+        keepRows = !!source && source.list === target?.list && source.group === target.group &&
+          (!made.feedback || made.feedback.kind === 'linked')
       } catch (error) {
         const text = reason(error)
         const uncertain = /abort|timeout|超时|丢失|待核实|断开/i.test(text)
@@ -663,7 +668,7 @@ function start(host: PageHost, root: HTMLElement): void {
         submitting = false
         claimBusy.delete(key)
         if (popup.node.open) popup.node.close()
-        if (named === profile) { draw(); void refresh(true) }
+        if (named === profile) { draw(); void refresh(true, keepRows) }
       }
     }
     void preview(true)

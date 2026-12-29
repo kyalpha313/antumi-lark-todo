@@ -259,7 +259,18 @@ it('未赋值任务直接显示领取和忽略，预览无人工核实，仅关�
     if (!task.custom_fields[0]?.text_value) delete task.custom_fields
     return task
   }
-  const root = await mount(made.page)
+  let submitted = false
+  let refreshing = false
+  let resume!: () => void
+  const gate = new Promise<void>(resolve => { resume = resolve })
+  const root = await mount(async (method, args) => {
+    if (method === 'claim') submitted = true
+    if (submitted && method === 'list' && !args?.snapshot) {
+      refreshing = true
+      await gate
+    }
+    return made.page(method, args)
+  })
   await shows(root, '上次同步成功')
   await shows(root, '待领取')
   expect(root.textContent).not.toMatch(/查看状态|待核实|核实并领取/)
@@ -277,8 +288,13 @@ it('未赋值任务直接显示领取和忽略，预览无人工核实，仅关�
     }
   }
   submit.click()
-  await shows(root, '打开会话')
+  try {
+    await vi.waitFor(() => expect(refreshing).toBe(true))
+    expect(root.textContent).toContain('正在同步飞书任务')
+    expect([...root.walk()].some(n => n.tag === 'button' && n.textContent === '打开会话' && !n.disabled)).toBe(true)
+  } finally { resume() }
   await vi.waitFor(() => expect(root.textContent).not.toContain('正在同步飞书任务'))
+  expect((await getButton(root, '打开会话')).disabled).toBe(false)
   expect(made.calls.filter(c => c.cmd === 'task tasks patch')).toHaveLength(1)
 })
 it('浏览页自动续读，首批能操作，完成后才显示总数', async () => {
