@@ -44,7 +44,10 @@ it('外部完成后保留手改标题，后台重试宿主拒绝，不依赖打�
   const done = await m.page<Board>('list', { mode: 'done', client: true, snapshot: true })
   expect(done.rows[0]?.titleNotice).toContain('改名失败')
   m.reject.rename = false
+  const before = scans(m)
   await sync(m)
+  expect(scans(m)).toBe(before)
+  await later(m, 910_000)
   expect(m.chats.get('c1')!.title).toBe('[已完成] 手改正文')
   const after = await m.page<Board>('list', { mode: 'done', client: true, snapshot: true, ifVersion: done.dataVersion })
   expect(after.rows[0]!.titleNotice).toBeUndefined()
@@ -96,7 +99,9 @@ it.each(['任务版本','负责人','会话','原会话恢复','目标标题','�
   if (kind === '原会话恢复') m.chats.get('c1')!.archived = false
   if (kind === '目标标题') m.chats.get('c2')!.title = '新标题'
   if (kind === '档案') m.local.set(conversationKey('c2'), { profile: 'other' })
-  await expect(accept(m, plan.token)).rejects.toThrow()
+  const expected = kind === '档案' ? /账号|档案|设置/ : kind === '会话' ? /项目归属/ :
+    kind === '原会话恢复' ? /已归档/ : /预览已变化/
+  await expect(accept(m, plan.token)).rejects.toThrow(expected)
   expect(writes(m)).toBe(before)
 })
 
@@ -214,4 +219,146 @@ it('同一档案多个会话在一轮中共享关联核验', async () => {
   expect(m.chats.get('c1')!.title).toMatch(/^\[已完成\]/)
   expect(m.chats.get('c2')!.title).toMatch(/^\[已完成\]/)
   expect(m.calls.slice(before).filter(c => c.cmd === 'task tasklists list' && !c.params.page_token)).toHaveLength(1)
+})
+
+const scans = (m: Fixture) => m.calls.filter(c => c.cmd === 'task tasklists list' && !c.params.page_token).length
+async function later(m: Fixture, ms: number) {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + ms)
+  try { m.advance(ms); await sync(m) } finally { clock.mockRestore() }
+}
+
+it('手改前缀需要用户处理时跳过关联扫描，修改标题后自动恢复', async () => {
+  const m = await claimed()
+  m.chats.get('c1')!.title = '[已完成] 手改'
+  finishOutside(m)
+  await sync(m)
+  const before = scans(m)
+  expect(m.local.get(prefix + 'title-notice:c1')).toContain('手动')
+  await sync(m)
+  expect(scans(m)).toBe(before)
+  m.chats.get('c1')!.title = '手改'
+  await sync(m)
+  expect(m.chats.get('c1')!.title).toBe('[已完成] 手改')
+  expect(scans(m)).toBe(before + 1)
+})
+
+it('清单核验持续失败时按十五分钟、三十分钟退避，成功后清除', async () => {
+  const m = await claimed()
+  finishOutside(m)
+  m.limits.push({ cmd: 'task tasklists list', remaining: 2, error: new Error('清单不可读') })
+  await sync(m)
+  const before = scans(m)
+  await later(m, 301_000)
+  expect(scans(m)).toBe(before)
+  await later(m, 910_000)
+  expect(scans(m)).toBe(before + 1)
+  await later(m, 1820_000)
+  expect(scans(m)).toBe(before + 1)
+  await later(m, 2730_000)
+  expect(m.chats.get('c1')!.title).toBe('[已完成] 测试任务')
+  expect(m.local.get(prefix + 'title-retry:c1')).toBeUndefined()
+})
+
+it('写入丢回执后由新会话直接完成，继承验收记录并能再续接', async () => {
+  const m = await claimed()
+  await m.call('submit_todo', { ...selected, summary: '交付记录' })
+  m.chats.get('c1')!.archived = true
+  const plan = await preview(m)
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, afterWrite: true, error: new Error('timeout') })
+  await expect(accept(m, plan.token)).rejects.toThrow('timeout')
+  expect(await m.call('finish_todo', selected, 'c2')).toMatchObject({ stage: '已完成' })
+  expect(m.local.get(prefix + 'link:' + T)).toMatchObject({ id: 'c2', summary: '交付记录' })
+  expect(m.local.get(prefix + 'resume:' + T)).toBeUndefined()
+  m.chats.get('c2')!.archived = true
+  m.chats.set('c3', { ...m.chats.get('c2')!, id: 'c3', archived: false })
+  const next = await m.call('resume_todo', { task: T }, 'c3')
+  expect(next.from.id).toBe('c2')
+  await accept(m, next.token, 'c3')
+  expect(m.fixture().get(T)!.session).toContain('｜c3')
+})
+
+it('续接写入未生效且原目标消失，换目标须独立核实两次并确认', async () => {
+  const m = await continued()
+  const plan = await preview(m)
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('timeout') })
+  await expect(accept(m, plan.token)).rejects.toThrow('timeout')
+  await expect(preview(m)).rejects.toThrow('5 秒')
+  m.chats.set('c3', { ...m.chats.get('c2')!, id: 'c3' })
+  m.chats.delete('c2')
+  const next = () => m.call('resume_todo', { task: T }, 'c3')
+  const before = writes(m)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6000)
+  try {
+    await expect(next()).rejects.toThrow('5 秒')
+    clock.mockReturnValue(Date.now() + 6000)
+    const fresh = await next()
+    expect(writes(m)).toBe(before)
+    await expect(accept(m, plan.token, 'c3')).rejects.toThrow('预览')
+    await accept(m, fresh.token, 'c3')
+    expect(writes(m)).toBe(before + 1)
+  } finally { clock.mockRestore() }
+})
+
+it('归档原会话的开工回执仅在续接成功后清理，不补发', async () => {
+  const m = await continued()
+  const key = prefix + 'start:' + T
+  m.local.set(key, { id: 'c1', state: 'unknown', text: '旧消息' })
+  const plan = await preview(m)
+  expect(m.local.get(key)).toBeTruthy()
+  await accept(m, plan.token)
+  expect(m.local.get(key)).toBeUndefined()
+  expect(m.local.get(prefix + 'title-notice:c1')).toBeUndefined()
+})
+
+it('无清单子项按父任务确认目录，预览后父项移出项目时拒绝', async () => {
+  const m = await continued()
+  const child = m.fixture().get(T)!
+  child.parent = OTHER
+  child.where = []
+  m.fixture().set(OTHER, makeTask())
+  const plan = await preview(m)
+  const before = writes(m)
+  m.fixture().get(OTHER)!.where = []
+  await expect(accept(m, plan.token)).rejects.toThrow('项目归属')
+  expect(writes(m)).toBe(before)
+  m.fixture().set(OTHER, makeTask())
+  await accept(m, (await preview(m)).token)
+  expect(writes(m)).toBe(before + 1)
+})
+
+it('目标项目在预览后改变则拒绝', async () => {
+  const m = await continued()
+  const plan = await preview(m)
+  m.chats.get('c2')!.projects = ['/other']
+  await expect(accept(m, plan.token)).rejects.toThrow('项目归属')
+})
+
+it('归档提示不占用八个活跃会话名额', async () => {
+  const m = await claimed()
+  for (let n = 0; n < 8; n++) {
+    const id = 'archived' + n
+    m.chats.set(id, { ...m.chats.get('c1')!, id, archived: true })
+    m.local.set(conversationKey(id), { profile: 'fixture' })
+    m.local.set(prefix + 'title-notice:' + id, '待同步')
+  }
+  finishOutside(m)
+  await sync(m)
+  expect(m.chats.get('c1')!.title).toBe('[已完成] 测试任务')
+  const before = scans(m)
+  await sync(m)
+  expect(scans(m)).toBe(before)
+})
+
+it('回执丢失后改用领取工具只读回原验收记录，不重复换绑', async () => {
+  const m = await claimed()
+  await m.call('submit_todo', { ...selected, summary: '验收证据' })
+  m.chats.get('c1')!.archived = true
+  const plan = await preview(m)
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, afterWrite: true, error: new Error('timeout') })
+  await expect(accept(m, plan.token)).rejects.toThrow('timeout')
+  const before = writes(m)
+  expect(await m.call('claim_todo', selected, 'c2')).toMatchObject({ stage: '待验收' })
+  expect(m.local.get(prefix + 'link:' + T)).toMatchObject({ id: 'c2', stage: '待验收', summary: '验收证据' })
+  expect(m.local.get(prefix + 'resume:' + T)).toBeUndefined()
+  expect(writes(m)).toBe(before)
 })

@@ -22,6 +22,10 @@ import { ignoreTree, ignoredRows, visibleEntry, visiblePlaces, type IgnoreEntry 
 import { accessibleInView, matchesDetailVersion, mergeDetail, needsDetail, problemText, sessionEvidence, visibleLocation } from './view-projection.js'
 
 export type Link = { id: string; stage: '进行中' | '待验收' | '已完成' | '已释放'; updated: number; summary?: string; list?: string }
+type ResumePlan = {
+  token: string; at: number; from: string; to: string; stamp: string; field: string
+  sent?: boolean; observed?: number; observedFor?: string
+}
 type Move = { id: string; source: Membership | null; target: Membership; before: string; during: string; after: string; people: string; oldComment?: string }
 type Pending = {
   id?: string; creating?: boolean; createdHere?: boolean; attempt?: string; path: string; title: string; agent: string; selectedAgent?: AgentChoice; move?: Move
@@ -121,6 +125,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   const intended = (binding: BindingIntent | string | undefined) => typeof binding === 'string' ? binding : binding?.id
 
   const link = async (guid: string) => await local.get(linkKey(profile, guid)) as Link | undefined
+  const resumeKey = (guid: string) => namespace + 'resume:' + guid
   const setLink = (guid: string, id: string, stage: Link['stage'], summary?: string, list?: string) => {
     const previous = local.get(linkKey(profile, guid)) as Link | undefined
     const current = { id, stage, ...(summary === undefined ? {} : { summary }),
@@ -160,6 +165,13 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   }
   const ancestry = new Map<string, Promise<Task>>()
   const titleNoticeKey = (id: string) => namespace + 'title-notice:' + id
+  const retryKey = (id: string) => namespace + 'title-retry:' + id
+  const manualKey = (id: string) => namespace + 'title-manual:' + id
+  const manualStamp = (id: string, title: string) => fingerprint([signature, title, associationIds(id).sort()])
+  const manualBlocked = (id: string, title: string) => {
+    const stamp = local.get(manualKey(id))
+    return !!stamp && stamp === manualStamp(id, title)
+  }
   const titleNotice = (id: string) => local.get(titleNoticeKey(id)) as string | undefined
   const titleClaims = (id: string) => local.get(namespace + 'title-claims:' + id) as Record<string, number | null> | undefined
   const markTitle = (id: string) => {
@@ -2010,10 +2022,14 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   // The calling conversation is always the destination. A copied title is never
   // proof of ownership. Only an archived, locally recorded owner can be replaced.
   async function resume(guid: string, id: string, token?: string) {
-    const key = namespace + 'resume:' + guid
-    type Plan = { token: string; at: number; from: string; to: string; stamp: string; field: string; sent?: boolean; observed?: number }
-    const plan = local.get(key) as Plan | undefined
+    const key = resumeKey(guid)
+    let plan = local.get(key) as ResumePlan | undefined
     const record = await link(guid)
+    if (plan && record && plan.from !== record.id) {
+      await checkCurrent()
+      local.delete(key)
+      plan = undefined
+    }
     if (!record || record.stage === '已释放' || record.id === id ||
         (local.get(conversationKey(record.id)) as ConversationState | undefined)?.profile !== profile)
       return fail('没有可接续的原会话关联，请核对任务和档案')
@@ -2021,7 +2037,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (token && (token !== plan?.token || plan.from !== from || plan.to !== id || plan.field !== sessionField))
       return fail('续接预览已变化，请重新核对')
     if (!sessionField || local.get(sessionConsent()) !== true) return fail('请先确认向飞书写入「Antumi 会话」字段')
-    if (await pending(guid) || unresolvedWrite(guid) || startRecord(guid)) return fail('请先核实原任务未完成的操作')
+    const start = startRecord(guid)
+    if (await pending(guid) || unresolvedWrite(guid) || (start && start.id !== from)) return fail('请先核实原任务未完成的操作')
     const chats = async () => {
       const { conversation: source } = await host.call('conversations.get', { id: from })
       const { conversation: target } = await host.call('conversations.get', { id })
@@ -2030,34 +2047,38 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     }
     const { source, target } = await chats()
     const task = await get(guid)
-    const verify = (task: Task, expected: string) => {
+    const verify = async (task: Task, expected: string) => {
       if (owner(task) !== expected || !task.assigneesKnown || !task.version || !task.completionKnown ||
-          !task.membershipsKnown || !task.groupKnown || !locations(task).some(at =>
-            target.projects.some(project => inProject(project, mapAt(at)))))
+          !task.membershipsKnown || !task.groupKnown)
         fail('关联、版本或项目归属无法核实，请重新核对')
+      const places = task.where.length ? locations(task) : await effective(task, true, true)
+      if (!places.some(at => target.projects.some(project => inProject(project, mapAt(at)))))
+        fail('关联、版本或项目归属无法核实，请重新核对')
+      return whereHash(places)
     }
-    const stamp = (task: Task, oldTitle: string, newTitle: string) => fingerprint([
+    const stamp = (task: Task, oldTitle: string, newTitle: string, placement: string) => fingerprint([
+      placement,
       signature, account.revision, guid, snapshot(task), task.version, task.title, sessionOf(task, sessionField),
       oldTitle, newTitle, target.projects, record.updated
     ])
     const recovering = plan?.sent && plan.to === id && plan.from === from && plan.field === sessionField && owner(task) === id
-    verify(task, recovering ? id : from)
+    const placement = await verify(task, recovering ? id : from)
     if (plan?.sent && !recovering) {
       // Never replay an uncertain write on the old confirmation. Recheck the
       // unchanged original owner twice, then require a fresh preview and consent.
-      if (token || plan.to !== id || plan.from !== from || plan.field !== sessionField)
+      if (token || plan.from !== from || plan.field !== sessionField)
         return fail('上次续接结果待核实，未重复写入。请核对原关联并重新预览')
-      const currentStamp = stamp(task, source.title, target.title)
-      if (plan.stamp !== currentStamp || !plan.observed || Date.now() - plan.observed > 300_000) {
+      const currentStamp = stamp(task, source.title, target.title, placement)
+      if (plan.observedFor !== id || plan.stamp !== currentStamp || !plan.observed || Date.now() - plan.observed > 300_000) {
         await checkCurrent()
-        local.set(key, { ...plan, stamp: currentStamp, observed: Date.now() })
+        local.set(key, { ...plan, stamp: currentStamp, observedFor: id, observed: Date.now() })
         return fail('上次续接结果不明，仍显示原会话。请至少 5 秒后重新预览核对')
       }
       if (Date.now() - plan.observed < 5000) return fail('请稍后再次核对原会话，未重复写入')
     }
     if (!token) {
-      const preview: Plan = { token: randomUUID(), at: Date.now(), from, to: id, field: sessionField,
-        stamp: stamp(task, source.title, target.title), sent: recovering }
+      const preview: ResumePlan = { token: randomUUID(), at: Date.now(), from, to: id, field: sessionField,
+        stamp: stamp(task, source.title, target.title, placement), sent: recovering }
       await checkCurrent()
       local.set(key, preview)
       return { task: guid, title: task.title, profile, from: { id: from, title: source.title }, to: { id, title: target.title },
@@ -2068,8 +2089,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (!recovering) {
       const latest = await chats()
       const now = await get(guid)
-      verify(now, from)
-      if (Date.now() - plan.at > 300_000 || stamp(now, latest.source.title, latest.target.title) !== plan.stamp ||
+      const livePlacement = await verify(now, from)
+      if (Date.now() - plan.at > 300_000 || stamp(now, latest.source.title, latest.target.title, livePlacement) !== plan.stamp ||
           !same(target.projects, latest.target.projects)) return fail('续接预览已变化或过期，请重新核对')
       await checkCurrent()
       local.set(key, { ...plan, sent: true })
@@ -2080,7 +2101,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         throw error
       }
       verified = await verifyWrite(() => get(guid))
-      verify(verified, id)
+      await verify(verified, id)
     }
     await checkCurrent()
     pin(id, false)
@@ -2088,14 +2109,27 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const history = local.get(historyKey(from)) as TitleHistory | undefined
     if (!local.get(historyKey(id)) && history?.prefix && history.observed === target.title && source.title === target.title)
       saveTitleHistory(id, { observed: target.title, prefix: history.prefix, manual: target.title.slice(history.prefix.length) })
-    const stage = verified.completedAt ? '已完成' : record.stage === '待验收' ? '待验收' : '进行中'
+    return { task: guid, conversation: id, stage: adoptLink(verified, id, record) }
+  }
+
+  // Both resume_todo and a later owner-verified operation can observe a successful transfer.
+  function adoptLink(task: Task, id: string, record: Link) {
+    const guid = task.guid
+    const stage = task.completedAt ? '已完成' : record.stage === '待验收' ? '待验收' : '进行中'
     setLink(guid, id, stage, record.summary, record.list)
     bumpClaim(guid)
     local.delete(feedbackKey(guid))
-    local.delete(key)
-    markTitle(from)
+    if (startRecord(guid)?.id === record.id) local.delete(startKey(guid))
+    local.delete(resumeKey(guid))
+    // A readback may already have marked the previous owner. Keep a reminder
+    // for other linked tasks, but do not queue an empty archived conversation.
+    if (!associationIds(record.id).some(other => other !== guid)) {
+      local.delete(titleNoticeKey(record.id))
+      local.delete(manualKey(record.id))
+      local.delete(retryKey(record.id))
+    }
     markTitle(id)
-    return { task: guid, conversation: id, stage }
+    return stage
   }
 
   async function transition(guid: string, id: string, to: Link['stage'], input: { summary?: string; confirmOpenChildren?: boolean }) {
@@ -2117,7 +2151,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (await pending(guid) || local.get(bindKey(guid)) || local.get(`${namespace}move:${guid}`)) fail('请先确认或重试未完成的领取或归属变更')
     if (to === '已完成' && task.completedAt) {
       await checkCurrent()
-      setLink(guid, id, to)
+      setLink(guid, id, to, record?.summary)
       return { task: guid, stage: to }
     }
     if (to !== '已释放') assertAvailable(task, id)
@@ -2157,7 +2191,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     } else {
       if (to === '待验收' && !input.summary) fail('缺少 summary')
       await checkCurrent()
-      setLink(guid, id, to, input.summary)
+      setLink(guid, id, to, to === '已完成' ? record?.summary : input.summary)
     }
     return { task: guid, stage: to, ...(input.summary ? { summary: input.summary } : {}) }
   }
@@ -2262,6 +2296,13 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     pin(id, false)
     themeFor(id, task.title)
     const record = await link(task.guid)
+    const plan = local.get(resumeKey(task.guid)) as ResumePlan | undefined
+    if (plan?.sent && plan.to === id && plan.field === sessionField && record?.id === plan.from &&
+        record.stage !== '已释放' && owner(task) === id) {
+      adoptLink(task, id, record)
+      return link(task.guid)
+    }
+    if (plan && plan.from !== record?.id) local.delete(resumeKey(task.guid))
     if (record?.id === id) return record
     const stage = task.completedAt ? '已完成' : base(task, null, false).stage as '待验收' | '进行中'
     setLink(task.guid, id, stage)
@@ -2346,9 +2387,11 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       if (manual !== undefined && (proposed.length > 200 || (phase && titlePrefix(manual)) || proposed.trim() !== proposed)) {
         const message = proposed.length > 200 ? '手动会话标题超过加前缀后的 200 字符上限，已保留。缩短标题后可同步会话标题。'
           : '手动会话标题含有进度前缀样式或边界空格，已保留。可调整标题后再同步。'
-        local.set(titleNoticeKey(id), message)
+        local.setMany([[titleNoticeKey(id), message], [manualKey(id), manualStamp(id, conversation.title)]])
+        local.delete(retryKey(id))
         return message
       }
+      local.delete(manualKey(id))
       const title = manual === undefined ? fitTitle(proposed, 200) : proposed
       if (conversation.title !== title) {
         saveTitleHistory(id, { ...history, pending: { title, prefix: phase } })
@@ -2365,6 +2408,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       if (!uncertainty) {
         local.set(namespace + 'title-claims:' + id, Object.fromEntries(actual.map(({ task }) => [task.guid, task.completedAt])))
         local.delete(titleNoticeKey(id))
+        local.delete(retryKey(id))
       }
       return uncertainty
     } catch (error) {
@@ -2460,7 +2504,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   }
 
   return { api, publishChanges, checkCurrent, owner, link, board, detail, inboxDetail, inboxComments, inboxFamily, previewFamily, summaries, readThrough, childRows, candidates, read, ignore, restore, preview, claimPage, claimStatus, claimFeedback, viewFeedback, syncTaskTitle, retryStart, clearPageConflict, confirmReleased, abandonCreation, claim, resume, transition, edit, moveTool,
-    backfill, authorizeNumbers, associationIds, observeProgress, fieldSetup, discoverSession, syncTitle, titleNotice, writeComment, get, async confirmSession() {
+    backfill, authorizeNumbers, associationIds, observeProgress, fieldSetup, discoverSession, syncTitle, titleNotice, manualBlocked, writeComment, get, async confirmSession() {
       if (!sessionField) fail('请先指定「Antumi 会话」字段')
       await checkCurrent()
       local.set(sessionConsent(), true)

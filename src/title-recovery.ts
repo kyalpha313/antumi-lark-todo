@@ -3,7 +3,7 @@ import { deadlineOf } from './budget.js'
 import { checkSaved, savedAccount, scope, type Context } from './config.js'
 import type { Lark } from './lark.js'
 import { profileGuard, type ProfileReader } from './profiles.js'
-import type { Transport } from './rate.js'
+import { isLimit, type Transport } from './rate.js'
 import { serial, storage } from './storage.js'
 import { pauseIfUnauthorized, syncInfo } from './sync.js'
 import { generationKey, viewScope } from './view-evidence.js'
@@ -36,24 +36,46 @@ export async function recoverTitles(context: Context, lark: Lark, transport: Tra
       const service = work(context, account, lark, transport, guard)
       const cursor = prefix + 'title-offset'
       const start = Number(local.get(cursor) ?? 0) % ids.length
-      const batch = ids.slice(start).concat(ids.slice(0, start)).slice(0, 8)
-      local.set(cursor, (start + batch.length) % ids.length)
+      type Retry = { failures: number; retryAt: number; scope: string }
+      const retryKey = (id: string) => prefix + 'title-retry:' + id
+      const retry = (id: string) => {
+        const saved = local.get(retryKey(id)) as Retry | undefined
+        return saved?.scope === signature ? saved : undefined
+      }
+      const defer = (id: string) => {
+        const failures = Math.min(5, (retry(id)?.failures ?? 0) + 1)
+        const retryAt = Date.now() + 15 * 60_000 * 2 ** (failures - 1)
+        local.set(retryKey(id), { scope: signature, failures, retryAt })
+      }
       const active: string[] = []
-      for (const id of batch) {
+      let visited = 0
+      for (const id of ids.slice(start).concat(ids.slice(0, start))) {
+        if (active.length >= 8 || visited >= 32 || deadlineOf(context) - Date.now() < 8000) break
+        visited++
+        if ((retry(id)?.retryAt ?? 0) > Date.now() || !service.titleNotice(id)) continue
         await guard?.()
         try {
-          if (!(await context.host.call('conversations.get', { id })).conversation.archived) active.push(id)
+          const { conversation } = await context.host.call('conversations.get', { id })
+          if (!conversation.archived && !service.manualBlocked(id, conversation.title)) active.push(id)
         } catch { /* A missing conversation must not prevent other retries. */ }
       }
+      local.set(cursor, (start + visited) % ids.length)
       if (!active.length) return
       const inventory = await associationInventory(context, account, service.api, service.associationIds(), 'tool')
+        .catch(error => {
+          // Rate limits have a shared Retry-After gate. Other failures back off per conversation.
+          if (!isLimit(error) && local.get(generationKey(profile)) === generation)
+            for (const id of active) if (service.titleNotice(id)) defer(id)
+          throw error
+        })
       for (const id of active) {
         if (deadlineOf(context) - Date.now() < 2500) return
         await serial(context, prefix, () => serial(context, conversationKey(id), async () => {
           await guard?.()
           const before = service.titleNotice(id)
           if (!before) return
-          await service.syncTitle(id, false, 'tool', inventory)
+          const problem = await service.syncTitle(id, false, 'tool', inventory)
+          if (problem && !local.get(prefix + 'title-manual:' + id)) defer(id)
           if (before !== service.titleNotice(id)) local.update(prefix + 'title-revision', n => Number(n ?? 0) + 1)
         }, false), false)
       }
