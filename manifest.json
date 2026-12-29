@@ -346,6 +346,20 @@
         }
       },
       {
+        "name": "resume_todo",
+        "title": "确认接续已归档会话的待办",
+        "description": "只用于明确接续已归档的原会话。先仅传 task 预览，向用户展示档案、任务、原会话和当前会话标题与 ID、写入影响。取得本次明确确认后才能传 token 和 confirmed=true 更新飞书关联。普通改名用 sync_todo_title。",
+        "inputSchema": {
+          "type": "object",
+          "required": ["task"],
+          "properties": {
+            "task": { "type": "string", "description": "任务 GUID" },
+            "token": { "type": "string", "description": "续接预览返回的确认凭据" },
+            "confirmed": { "type": "boolean" }
+          }
+        }
+      },
+      {
         "name": "sync_todo_title",
         "title": "同步待办会话标题",
         "description": "单独核实任务状态并重新同步当前会话标题。只按用户明确授权执行。",

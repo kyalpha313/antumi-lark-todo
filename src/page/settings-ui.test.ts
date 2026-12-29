@@ -273,7 +273,7 @@ it('范围未核实的空快照不显示没有待办', async () => {
   const made = setup({ listing: 'complete' })
   const board = await made.page<Board>('list')
   const root = await mount(async () => ({ ...board, rows: [], partial: true }))
-  await shows(root, '任务总数待核实')
+  await shows(root, '任务总数待同步')
   expect(root.textContent).not.toContain('没有未完成的待办')
 })
 
@@ -988,4 +988,25 @@ it('子项单独忽略后撤销，已展开的树原位恢复，不重拉列表'
   await shows(root, '已恢复')
   await shows(list, '单独操作的子项')
   expect(m.calls.slice(start).filter(c => c.cmd === 'task tasklists tasks')).toHaveLength(0)
+})
+
+it('收件箱标题在前，待同步在第二行，不把未知当成待领取', async () => {
+  const made = setup({ listing: 'complete' })
+  const board = await made.page<Board>('list')
+  const root = await mount(async () => ({ ...board, rows: board.rows.map(r => ({ ...r, stage: '待核实', verified: false })) }))
+  await shows(root, '测试任务')
+  const main = await find(root, n => n.className === 'main' && n.textContent.includes('测试任务'))
+  expect(main.children.slice(0, 2).map(n => n.className)).toEqual(['heading', 'meta'])
+  expect(main.children[1]!.textContent).toContain('待同步')
+  expect([...root.walk()].some(n => n.tag === 'button' && n.textContent === '领取')).toBe(false)
+})
+
+it('最近完成行可补同步标题', async () => {
+  const made = setup({ listing: 'complete', task: { session: '已关联｜c1', completedAt: Date.now() - 5000 } })
+  const board = await made.page<Board>('list', { mode: 'done' })
+  const retry = vi.fn(async (_args: unknown) => ({ problem: null }))
+  const root = await mount(async (method, args) => method === 'sync_title' ? retry(args) :
+    { ...board, rows: board.rows.map(r => ({ ...r, titleNotice: '稍后再试' })) }, { mode: 'done' })
+  await press(root, '同步标题')
+  expect(retry).toHaveBeenCalledWith(expect.objectContaining({ task: T, conversation: 'c1', confirm: true }))
 })

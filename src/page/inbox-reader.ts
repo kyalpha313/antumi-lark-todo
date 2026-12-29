@@ -266,7 +266,7 @@ export function createReader(host: Pick<PageHost, 'call' | 'open'>, layout: HTML
         heading.append(element('strong', '', item.title))
         const link = openableTaskUrl(item.url)
         if (link) heading.append(iconButton('在飞书打开 · ' + item.title, 'external', () => host.open(link)))
-        kid.append(parts.meta, heading, parts.notes)
+        kid.append(heading, parts.meta, parts.notes)
         const show = s.expanded.has(id)
         const more = element('div', 'disclosure')
         const toggle = button(show ? '收起说明' : '展开说明', () => {

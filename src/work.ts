@@ -2007,6 +2007,97 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     return { ...briefly(task), conversation: id, stage: '进行中', guide: await workGuide(task, list) }
   }
 
+  // The calling conversation is always the destination. A copied title is never
+  // proof of ownership. Only an archived, locally recorded owner can be replaced.
+  async function resume(guid: string, id: string, token?: string) {
+    const key = namespace + 'resume:' + guid
+    type Plan = { token: string; at: number; from: string; to: string; stamp: string; field: string; sent?: boolean; observed?: number }
+    const plan = local.get(key) as Plan | undefined
+    const record = await link(guid)
+    if (!record || record.stage === '已释放' || record.id === id ||
+        (local.get(conversationKey(record.id)) as ConversationState | undefined)?.profile !== profile)
+      return fail('没有可接续的原会话关联，请核对任务和档案')
+    const from = record.id
+    if (token && (token !== plan?.token || plan.from !== from || plan.to !== id || plan.field !== sessionField))
+      return fail('续接预览已变化，请重新核对')
+    if (!sessionField || local.get(sessionConsent()) !== true) return fail('请先确认向飞书写入「Antumi 会话」字段')
+    if (await pending(guid) || unresolvedWrite(guid) || startRecord(guid)) return fail('请先核实原任务未完成的操作')
+    const chats = async () => {
+      const { conversation: source } = await host.call('conversations.get', { id: from })
+      const { conversation: target } = await host.call('conversations.get', { id })
+      if (!source.archived || target.archived) return fail('只允许从已归档的原会话接续到当前未归档会话')
+      return { source, target }
+    }
+    const { source, target } = await chats()
+    const task = await get(guid)
+    const verify = (task: Task, expected: string) => {
+      if (owner(task) !== expected || !task.assigneesKnown || !task.version || !task.completionKnown ||
+          !task.membershipsKnown || !task.groupKnown || !locations(task).some(at =>
+            target.projects.some(project => inProject(project, mapAt(at)))))
+        fail('关联、版本或项目归属无法核实，请重新核对')
+    }
+    const stamp = (task: Task, oldTitle: string, newTitle: string) => fingerprint([
+      signature, account.revision, guid, snapshot(task), task.version, task.title, sessionOf(task, sessionField),
+      oldTitle, newTitle, target.projects, record.updated
+    ])
+    const recovering = plan?.sent && plan.to === id && plan.from === from && plan.field === sessionField && owner(task) === id
+    verify(task, recovering ? id : from)
+    if (plan?.sent && !recovering) {
+      // Never replay an uncertain write on the old confirmation. Recheck the
+      // unchanged original owner twice, then require a fresh preview and consent.
+      if (token || plan.to !== id || plan.from !== from || plan.field !== sessionField)
+        return fail('上次续接结果待核实，未重复写入。请核对原关联并重新预览')
+      const currentStamp = stamp(task, source.title, target.title)
+      if (plan.stamp !== currentStamp || !plan.observed || Date.now() - plan.observed > 300_000) {
+        await checkCurrent()
+        local.set(key, { ...plan, stamp: currentStamp, observed: Date.now() })
+        return fail('上次续接结果不明，仍显示原会话。请至少 5 秒后重新预览核对')
+      }
+      if (Date.now() - plan.observed < 5000) return fail('请稍后再次核对原会话，未重复写入')
+    }
+    if (!token) {
+      const preview: Plan = { token: randomUUID(), at: Date.now(), from, to: id, field: sessionField,
+        stamp: stamp(task, source.title, target.title), sent: recovering }
+      await checkCurrent()
+      local.set(key, preview)
+      return { task: guid, title: task.title, profile, from: { id: from, title: source.title }, to: { id, title: target.title },
+        token: preview.token, effect: recovering ? '只核对已写入的关联，补齐本机记录' : '将此任务的飞书会话字段改为当前会话，保留任务状态。请向用户展示双方标题与 ID 并取得确认' }
+    }
+    if (!plan) return fail('请先预览续接')
+    let verified = task
+    if (!recovering) {
+      const latest = await chats()
+      const now = await get(guid)
+      verify(now, from)
+      if (Date.now() - plan.at > 300_000 || stamp(now, latest.source.title, latest.target.title) !== plan.stamp ||
+          !same(target.projects, latest.target.projects)) return fail('续接预览已变化或过期，请重新核对')
+      await checkCurrent()
+      local.set(key, { ...plan, sent: true })
+      try {
+        await api.patch(guid, { custom_fields: [{ guid: sessionField, text_value: target.title + '｜' + id }] })
+      } catch (error) {
+        if (rejectedWrite(error)) local.delete(key)
+        throw error
+      }
+      verified = await verifyWrite(() => get(guid))
+      verify(verified, id)
+    }
+    await checkCurrent()
+    pin(id, false)
+    themeFor(id, target.title)
+    const history = local.get(historyKey(from)) as TitleHistory | undefined
+    if (!local.get(historyKey(id)) && history?.prefix && history.observed === target.title && source.title === target.title)
+      saveTitleHistory(id, { observed: target.title, prefix: history.prefix, manual: target.title.slice(history.prefix.length) })
+    const stage = verified.completedAt ? '已完成' : record.stage === '待验收' ? '待验收' : '进行中'
+    setLink(guid, id, stage, record.summary, record.list)
+    bumpClaim(guid)
+    local.delete(feedbackKey(guid))
+    local.delete(key)
+    markTitle(from)
+    markTitle(id)
+    return { task: guid, conversation: id, stage }
+  }
+
   async function transition(guid: string, id: string, to: Link['stage'], input: { summary?: string; confirmOpenChildren?: boolean }) {
     const task = await get(guid)
     const held = owner(task)
@@ -2140,6 +2231,20 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const automatic = stripPrefix(title) === title && known.some((item) => fitTitle(item, 100) === title || fitTitle(item, 200) === title)
     return automatic ? { observed: title, prefix: '' } : { observed: title, prefix: '', manual: title }
   }
+  // A list row can request a check but never authorizes a rename.
+  function observeProgress(rows: Row[]) {
+    if (prefs.prefix !== true) return
+    const recorded = new Set(local.keys(namespace + 'link:'))
+    for (const row of rows) {
+      if (!recorded.has(linkKey(profile, row.guid))) continue
+      const linked = local.get(linkKey(profile, row.guid)) as Link | undefined
+      if (!linked || linked.stage === '已释放' || row.ignored) continue
+      const claims = titleClaims(linked.id)
+      if (claims && Object.hasOwn(claims, row.guid)) {
+        if (claims[row.guid] !== row.completedAt || row.claimOwner !== undefined && row.claimOwner !== linked.id) markTitle(linked.id)
+      } else if (row.completedAt && linked.stage !== '已完成' && row.claimOwner === linked.id) markTitle(linked.id)
+    }
+  }
   function associationIds(id?: string): string[] {
     const linkPrefix = namespace + 'link:'
     const linked = local.keys(linkPrefix).filter((key) => {
@@ -2170,7 +2275,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       local.set(snapshotKey(task.guid), { at: Date.now(), field: sessionField, task: JSON.parse(JSON.stringify(titleTask)) })
     }
   }
-  async function syncTitle(id: string, appending = false, mode: 'foreground' | 'page' | 'tool' = 'foreground'): Promise<string | undefined> {
+  async function syncTitle(id: string, appending = false, mode: 'foreground' | 'page' | 'tool' = 'foreground',
+    verified?: Map<string, Task[]>): Promise<string | undefined> {
     if (prefs.prefix !== true) return
     const explicit = mode !== 'foreground'
     try {
@@ -2206,7 +2312,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       if (uncertainty) local.set(titleNoticeKey(id), uncertainty)
       if (explicit || !appending && actual.every(({ stage }) => stage === '已完成')) {
         try {
-          const inventory = await associationInventory(context, account, api, associationIds(), mode)
+          const inventory = verified ?? await associationInventory(context, account, api, associationIds(), mode)
           actual = await Promise.all((inventory.get(id) ?? []).filter((task) => !flags[task.guid]).map((task) => {
             recall(task); rememberTitle(task)
             return recordFor(task)
@@ -2217,12 +2323,12 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         }
       }
       const { conversation } = await host.call('conversations.get', { id })
-      if (conversation.archived) return
+      if (conversation.archived) return '原会话已归档。可恢复原会话，或在续接会话中用 resume_todo 预览并确认接手。'
       await checkCurrent()
       const possibleBodies = actual.map(({ task, record }) => titleBody(task, record?.list))
       if (state.theme && actual.length !== 1) possibleBodies.push(state.theme)
       const history = observeTitle(id, conversation.title, possibleBodies)
-      let phase = unverified ? '[待同步] ' : ''
+      let phase = uncertainty ? '[待同步] ' : ''
       let body = conversation.title.slice(history.prefix.length)
       if (!uncertainty && actual.length === 1) {
         const { task, stage, record } = actual[0]!
@@ -2353,8 +2459,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     saveRows(context, account, signature, rows, restore)
   }
 
-  return { api, publishChanges, checkCurrent, owner, link, board, detail, inboxDetail, inboxComments, inboxFamily, previewFamily, summaries, readThrough, childRows, candidates, read, ignore, restore, preview, claimPage, claimStatus, claimFeedback, viewFeedback, syncTaskTitle, retryStart, clearPageConflict, confirmReleased, abandonCreation, claim, transition, edit, moveTool,
-    backfill, authorizeNumbers, associationIds, fieldSetup, discoverSession, syncTitle, titleNotice, writeComment, get, async confirmSession() {
+  return { api, publishChanges, checkCurrent, owner, link, board, detail, inboxDetail, inboxComments, inboxFamily, previewFamily, summaries, readThrough, childRows, candidates, read, ignore, restore, preview, claimPage, claimStatus, claimFeedback, viewFeedback, syncTaskTitle, retryStart, clearPageConflict, confirmReleased, abandonCreation, claim, resume, transition, edit, moveTool,
+    backfill, authorizeNumbers, associationIds, observeProgress, fieldSetup, discoverSession, syncTitle, titleNotice, writeComment, get, async confirmSession() {
       if (!sessionField) fail('请先指定「Antumi 会话」字段')
       await checkCurrent()
       local.set(sessionConsent(), true)

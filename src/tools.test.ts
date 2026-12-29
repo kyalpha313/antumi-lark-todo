@@ -410,7 +410,7 @@ it('追加会重查上一条关联，终态与主动同步能发现未读外部�
   expect(await made.call('sync_todo_title', { confirmed: true }, id)).toMatchObject({ titleProblem: null })
 })
 
-it('不能核实已有会话完整范围时去掉过期进度并报告可同步', async () => {
+it('不能核实已有会话完整范围时显示待同步，避免保留过期进度', async () => {
   const first = account()
   first.prefs.prefix = true
   const made = setup({ first, listing: 'complete' })
@@ -419,7 +419,7 @@ it('不能核实已有会话完整范围时去掉过期进度并报告可同步'
   await made.call('submit_todo', { ...selected, summary: '已验收' })
   made.catalog.set('fixture', [])
   expect(await made.call('finish_todo', selected)).toMatchObject({ titleProblem: expect.stringContaining('关联范围待核实') })
-  expect(made.chats.get('c1')?.title).toBe('测试任务')
+  expect(made.chats.get('c1')?.title).toBe('[待同步] 测试任务')
 })
 
 

@@ -900,7 +900,7 @@ function start(host: PageHost, root: HTMLElement): void {
       }))
     }
     const titleOwner = row.claimOwner ?? row.conversation?.id
-    if (!writeAccess && !row.completedAt && !row.ignored && row.titleNotice && titleOwner && actions.childElementCount < 2) {
+    if (!writeAccess && !row.ignored && row.titleNotice && titleOwner && actions.childElementCount < 2) {
       main.append(element('div', 'sub', row.titleNotice))
       actions.append(button('同步标题', () => {
         const named = profile
@@ -916,8 +916,8 @@ function start(host: PageHost, root: HTMLElement): void {
     const stage = row.ignored ? '已忽略' : row.completedAt ? '已完成' : outcome?.kind === 'failed' ? '领取失败' :
       outcome && ['unknown', 'conflict'].includes(outcome.kind) ? '领取待核实' :
       waiting ? '等你回复' : outcome?.kind === 'linked' && row.stage === '待领取' ? '进行中' : row.stage
-    const status = element('span', 'stage', stage)
-    status.dataset.stage = stage
+    const status = element('span', 'stage', stage === '待核实' ? '待同步' : stage)
+    status.dataset.stage = status.textContent
     status.prepend(icon(stage))
     meta.append(status)
     if (row.number) meta.append(element('span', 'number', '#' + row.number))
@@ -926,7 +926,7 @@ function start(host: PageHost, root: HTMLElement): void {
     else if (row.location) {
       const list = catalog.find(item => item.id === row.location?.list && !item.hidden && !item.missing)
       const group = list?.groups.find(item => item.id === row.location?.group && !item.missing)
-      if (!row.groupKnown) meta.append(element('span', '', '分组待核实'))
+      if (!row.groupKnown) meta.append(element('span', '', '分组待同步'))
       else if (group && !group.default && (row.guid === rootRow.guid || row.location.group !== rootRow.location?.group))
         meta.append(element('span', '', group.name))
     }
@@ -972,7 +972,7 @@ function start(host: PageHost, root: HTMLElement): void {
       expander.setAttribute('aria-expanded', String(isOpen))
       meta.append(expander)
     }
-    main.append(meta, heading, notes)
+    main.append(heading, meta, notes)
     item.append(main, actions)
     for (const node of Array.from(item.querySelectorAll('button'))) node.dataset.focus ??= row.guid + ':' + node.textContent
     wrapper.append(item)
@@ -1058,7 +1058,7 @@ function start(host: PageHost, root: HTMLElement): void {
     }
     const unresolved = visible.filter(row => !row.ignored && (row.stage === '待核实' || !row.groupKnown)).length
     if ((loading || board?.partial) && !board?.sync?.paused) {
-      const first = element('p', 'sub', loading ? '正在读取本机待办…' : syncing ? '正在首次同步，任务总数待核实' : '还没有完整的同步记录，任务总数待核实。')
+      const first = element('p', 'sub', loading ? '正在读取本机待办…' : syncing ? '正在首次同步，任务总数待同步' : '还没有完整的同步记录，任务总数待同步。')
       if (!loading && !manual && !seconds) first.append(button('立即刷新', () => void refresh(true), 'bare'))
       first.setAttribute('role', 'status')
       parts.push(first)

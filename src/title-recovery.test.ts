@@ -1,0 +1,217 @@
+import { expect, it, vi } from 'vitest'
+import { account, setup, T, OTHER, makeTask } from './test-setup.js'
+import { scope } from './config.js'
+import { conversationKey } from './work.js'
+import type { Board } from './row.js'
+
+const selected = { task: T, confirmed: true }
+const prefix = scope('fixture')
+async function claimed() {
+  const first = account()
+  first.prefs.prefix = true
+  const m = setup({ first, listing: 'complete', task: { version: '100' } })
+  m.chats.get('c1')!.title = '测试任务'
+  await m.call('claim_todo', { ...selected, confirm_field: true })
+  return m
+}
+type Fixture = Awaited<ReturnType<typeof claimed>>
+const writes = (m: Fixture) => m.calls.filter(c => c.cmd === 'task tasks patch').length
+const finishOutside = (m: Fixture) => Object.assign(m.fixture().get(T)!, { completedAt: Date.now() - 5_000, version: '101' })
+const sync = (m: Fixture) => m.plugin.schedule('sync')
+
+it('完成成功但清单读取失败，后台只补标题，重复唤醒不重复写', async () => {
+  const m = await claimed()
+  await m.call('submit_todo', { ...selected, summary: '已交付' })
+  m.limits.push({ cmd: 'task tasklists list', remaining: 1, error: new Error('Failed to list tasklist') })
+  expect((await m.call('finish_todo', selected)).titleProblem).toContain('Failed to list tasklist')
+  const count = writes(m)
+  expect(m.chats.get('c1')!.title).toBe('[待同步] 测试任务')
+  await sync(m)
+  expect(m.chats.get('c1')!.title).toBe('[已完成] 测试任务')
+  const reads = m.calls.length
+  await sync(m)
+  expect(m.calls.length).toBe(reads)
+  expect(writes(m)).toBe(count)
+  expect(m.local.get(prefix + 'title-notice:c1')).toBeUndefined()
+})
+
+it('外部完成后保留手改标题，后台重试宿主拒绝，不依赖打开页面', async () => {
+  const m = await claimed()
+  m.chats.get('c1')!.title = '[进行中] 手改正文'
+  finishOutside(m)
+  m.reject.rename = true
+  await sync(m)
+  const done = await m.page<Board>('list', { mode: 'done', client: true, snapshot: true })
+  expect(done.rows[0]?.titleNotice).toContain('改名失败')
+  m.reject.rename = false
+  await sync(m)
+  expect(m.chats.get('c1')!.title).toBe('[已完成] 手改正文')
+  const after = await m.page<Board>('list', { mode: 'done', client: true, snapshot: true, ifVersion: done.dataVersion })
+  expect(after.rows[0]!.titleNotice).toBeUndefined()
+})
+
+it('外部完成后核实同会话的其他任务，避免部分完成误标', async () => {
+  const m = await claimed()
+  finishOutside(m)
+  m.fixture().set(OTHER, makeTask({ session: '额外关联｜c1' }))
+  await sync(m)
+  expect(m.chats.get('c1')!.title).toBe('[进行中 1/2] 测试任务')
+})
+
+async function continued() {
+  const m = await claimed()
+  m.chats.get('c1')!.archived = true
+  m.chats.get('c2')!.title = m.chats.get('c1')!.title
+  finishOutside(m)
+  return m
+}
+const preview = (m: Fixture) => m.call('resume_todo', { task: T }, 'c2')
+const accept = (m: Fixture, token: string, id = 'c2') => m.call('resume_todo', { ...selected, token }, id)
+
+it('归档原会话，续接会话明确确认后接手，保留已完成状态', async () => {
+  const m = await continued()
+  await sync(m)
+  const before = writes(m)
+  const plan = await preview(m)
+  expect(plan).toMatchObject({ from: { id: 'c1' }, to: { id: 'c2' }, token: expect.any(String) })
+  expect(m.chats.get('c2')!.title).toBe('[进行中] 测试任务')
+  expect(writes(m)).toBe(before)
+  await expect(m.call('resume_todo', { task: T, token: plan.token }, 'c2')).rejects.toThrow()
+  expect(await accept(m, plan.token)).toMatchObject({ conversation: 'c2', stage: '已完成' })
+  expect(m.chats.get('c2')!.title).toBe('[已完成] 测试任务')
+  expect(m.fixture().get(T)!.session).toContain('｜c2')
+  expect(m.local.get(prefix + 'link:' + T)).toMatchObject({ id: 'c2', stage: '已完成' })
+  await expect(accept(m, plan.token)).rejects.toThrow()
+  expect(writes(m)).toBe(before + 1)
+})
+
+it.each(['任务版本','负责人','会话','原会话恢复','目标标题','档案'])('确认后发现%s变化，不换绑', async kind => {
+  const m = await continued()
+  const plan = await preview(m)
+  const before = writes(m)
+  const task = m.fixture().get(T)!
+  if (kind === '任务版本') task.version = '102'
+  if (kind === '负责人') task.assignees = ['other']
+  if (kind === '会话') task.session = '其他｜other'
+  if (kind === '原会话恢复') m.chats.get('c1')!.archived = false
+  if (kind === '目标标题') m.chats.get('c2')!.title = '新标题'
+  if (kind === '档案') m.local.set(conversationKey('c2'), { profile: 'other' })
+  await expect(accept(m, plan.token)).rejects.toThrow()
+  expect(writes(m)).toBe(before)
+})
+
+it('原会话仍活跃，禁止预览换绑', async () => {
+  const m = await claimed()
+  await expect(preview(m)).rejects.toThrow('已归档')
+})
+
+it('首次写入已成功但回执丢失，核实后只补本地记录', async () => {
+  const m = await continued()
+  const plan = await preview(m)
+  const before = writes(m)
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, afterWrite: true, error: new Error('timeout') })
+  await expect(accept(m, plan.token)).rejects.toThrow('timeout')
+  expect(m.fixture().get(T)?.session).toContain('｜c2')
+  expect(await accept(m, plan.token)).toMatchObject({ conversation: 'c2', stage: '已完成' })
+  expect(m.chats.get('c2')!.title).toBe('[已完成] 测试任务')
+  expect(writes(m)).toBe(before + 1)
+})
+
+it('续接超时未落库时旧确认不可重复提交，两次复核后才有新预览', async () => {
+  const m = await continued()
+  const plan = await preview(m)
+  const before = writes(m)
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('timeout') })
+  await expect(accept(m, plan.token)).rejects.toThrow('timeout')
+  await expect(accept(m, plan.token)).rejects.toThrow('未重复写入')
+  await expect(preview(m)).rejects.toThrow('5 秒')
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6000)
+  try {
+    const next = await preview(m)
+    expect(next.token).not.toBe(plan.token)
+    expect(writes(m)).toBe(before + 1)
+    await accept(m, next.token)
+    expect(writes(m)).toBe(before + 2)
+  } finally { clock.mockRestore() }
+})
+
+it('后台标题核验限流后保留提示，不占用冷却期，不重复完成', async () => {
+  const m = await claimed()
+  finishOutside(m)
+  const before = writes(m)
+  m.limits.push({ cmd: 'task tasklists list', remaining: 1, error: new Error('HTTP 429 Too Many Requests\nRetry-After: 600') })
+  await sync(m)
+  expect(m.local.get(prefix + 'title-notice:c1')).toBeTruthy()
+  const count = m.calls.length
+  await sync(m)
+  expect(m.calls.length).toBe(count)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 620_000)
+  try {
+    m.advance(620_000)
+    await sync(m)
+    expect(m.chats.get('c1')!.title).toBe('[已完成] 测试任务')
+    expect(writes(m)).toBe(before)
+  } finally { clock.mockRestore() }
+})
+
+it('关闭进度前缀后，即使有旧提示也不补改', async () => {
+  const m = await claimed()
+  const first = account()
+  first.prefs.prefix = false
+  m.local.set('v4:account:fixture', first)
+  m.local.set(prefix + 'title-notice:c1', '尚未确认')
+  finishOutside(m)
+  await sync(m)
+  expect(m.chats.get('c1')!.title).toBe('[进行中] 测试任务')
+  expect(m.calls.some(c => c.cmd === 'task tasklists list')).toBe(false)
+})
+
+it('后台核验途中切换档案，不回写旧会话', async () => {
+  const m = await claimed()
+  finishOutside(m)
+  m.reply.after = async args => {
+    if (args.slice(0, 3).join(' ') === 'task tasklists list') m.local.set('v4:active', 'other')
+  }
+  await sync(m)
+  expect(m.local.get('v4:active')).toBe('other')
+  expect(m.chats.get('c1')!.title).toBe('[进行中] 测试任务')
+})
+
+it('续接保留待验收记录，不改变同一原会话中的其他任务', async () => {
+  const m = await claimed()
+  m.fixture().set(OTHER, makeTask({ title: '第二条' }))
+  await m.call('claim_todo', { ...selected, task: OTHER })
+  await m.call('submit_todo', { ...selected, summary: '交付记录' })
+  m.chats.get('c1')!.archived = true
+  m.chats.get('c2')!.title = '自定义续接主题'
+  const original = m.fixture().get(OTHER)!.session
+  const plan = await preview(m)
+  await accept(m, plan.token)
+  expect(m.fixture().get(OTHER)!.session).toBe(original)
+  expect(m.local.get(prefix + 'link:' + T)).toMatchObject({ id: 'c2', stage: '待验收', summary: '交付记录' })
+  expect(m.chats.get('c2')!.title).toBe('[待验收] 自定义续接主题')
+})
+
+it('过期预览和非原项目会话不能接续', async () => {
+  const m = await continued()
+  const plan = await preview(m)
+  const before = writes(m)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 301_000)
+  try { await expect(accept(m, plan.token)).rejects.toThrow('过期') } finally { clock.mockRestore() }
+  m.chats.get('c2')!.projects = ['/other']
+  await expect(preview(m)).rejects.toThrow('项目归属')
+  expect(writes(m)).toBe(before)
+})
+
+it('同一档案多个会话在一轮中共享关联核验', async () => {
+  const m = await claimed()
+  m.fixture().set(OTHER, makeTask({ title: '另一个任务' }))
+  await m.call('claim_todo', { ...selected, task: OTHER }, 'c2')
+  finishOutside(m)
+  m.fixture().get(OTHER)!.completedAt = Date.now() - 1000
+  const before = m.calls.length
+  await sync(m)
+  expect(m.chats.get('c1')!.title).toMatch(/^\[已完成\]/)
+  expect(m.chats.get('c2')!.title).toMatch(/^\[已完成\]/)
+  expect(m.calls.slice(before).filter(c => c.cmd === 'task tasklists list' && !c.params.page_token)).toHaveLength(1)
+})
