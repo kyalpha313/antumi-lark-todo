@@ -8,15 +8,33 @@ export function visibleRows(board: Board, mode: Mode, details: ReadonlyMap<strin
     if (mode === 'open' && row.completedAt || mode === 'done' && !row.completedAt) return []
     const where = row.where.filter(({ list }) => visible.has(list))
     if (!where.length && row.where.length) return []
-    if (!row.location || visible.has(row.location.list)) return [{ ...row, where }]
+    if (!row.location || visible.has(row.location.list)) return [where.length === row.where.length ? row : { ...row, where }]
     if (!where[0]) return []
     return [{ ...row, where, location: where[0], groupKnown: false }]
   })
 }
 
+// Remote updated_at, local read order and claim feedback are independent clocks.
+// A late response must not undo a newer observation or a local claim.
+export function canOverlay(row: Row, detail: Row) {
+  if (row.guid !== detail.guid || row.ignored || detail.ignored || row.parent !== detail.parent ||
+      row.parentContext?.guid !== detail.parentContext?.guid ||
+      (detail.observed ?? 0) < (row.observed ?? 0) || (detail.claimVersion ?? 0) < (row.claimVersion ?? 0)) return false
+  if (row.version && detail.version && (detail.version.length < row.version.length ||
+      detail.version.length === row.version.length && detail.version < row.version)) return false
+  const prior = row.claimFeedback
+  const next = detail.claimFeedback
+  if (prior && (prior.version ?? 0) >= (detail.claimVersion ?? 0)) {
+    if ((prior.version ?? 0) > (next?.version ?? 0) ||
+        prior.version === next?.version && (prior.sequence ?? 0) > (next?.sequence ?? 0)) return false
+  }
+  return true
+}
+
 export function currentRow(row: Row, details: ReadonlyMap<string, Row>): Row {
   const detail = details.get(row.guid)
-  return !row.ignored && detail && (detail.observed ?? 0) >= (row.observed ?? 0) ? detail : row
+  return detail && (detail.observed === undefined && row.observed === undefined ||
+    (detail.observed ?? 0) > (row.observed ?? 0)) && canOverlay(row, detail) ? detail : row
 }
 
 export function needsFamilyRefresh(previous: Board | null | undefined, completed: Board): boolean {
@@ -31,6 +49,7 @@ export function familyRequests<T>() {
   }
   return {
     clear: () => active.clear(),
+    cancel: (guid: string) => active.delete(guid),
     inFlight,
     load(guid: string, revision: number | undefined, current: () => boolean, load: () => Promise<T>,
       resolved: (value: T) => void, failed: (error: unknown) => void) {

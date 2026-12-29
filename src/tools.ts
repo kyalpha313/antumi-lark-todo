@@ -1,3 +1,5 @@
+import { pauseIfUnauthorized } from './sync.js'
+import { pushPageBadge } from './page-badge.js'
 import { PluginError, type PluginCallFields } from '@antumi/plugin-sdk'
 import { BudgetError, requireTime, withBudget } from './budget.js'
 import { isLimit, OperationGuardError } from './rate.js'
@@ -91,6 +93,7 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
     const id = requiredId(context)
     const account = await accountFor(context)
     const { profile } = account
+    const signature = viewScope(context, account)
     return serial(context, scope(profile), () => serial(context, conversationKey(id), async () => {
       const check = mutationGuard(context, account)
       await check?.()
@@ -101,7 +104,17 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
       if (tasks.length > 50) throw new PluginError('一次最多操作 50 条已确认的任务')
       const resultFor = async (guid: string) => {
         let result
-        try { result = await action(service, id, guid) } finally { invalidateViews(context, profile) }
+        let failed = true
+        try {
+          result = await action(service, id, guid)
+          failed = false
+        } catch (error) {
+          pauseIfUnauthorized(context, account, signature, error)
+          throw error
+        } finally {
+          await service.publishChanges([guid], failed)
+          invalidateViews(context, profile)
+        }
         if (!updateTitle || args.tasks !== undefined) return result
         const titleProblem = await service.syncTitle(id, updateTitle === 'append')
         return titleProblem ? { ...result, titleProblem } : result
@@ -130,7 +143,10 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
         }
       }
       return batchReceipt(results)
-    }))
+    })).catch((error: unknown) => {
+      pauseIfUnauthorized(context, account, signature, error)
+      throw error
+    }).finally(() => pushPageBadge(original))
   }
   return {
     async list_todos(args: Args, context: Context) {

@@ -20,6 +20,8 @@
     "src"
   ],
   "exclude": [
-    "src/page/main.ts"
+    "src/page/main.ts",
+    "src/page/inbox-dom.ts",
+    "src/page/inbox-reader.ts"
   ]
 }

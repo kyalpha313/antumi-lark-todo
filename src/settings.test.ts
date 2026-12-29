@@ -178,7 +178,8 @@ it('字段查找仅返回正确类型，保存前复核变化，保留隐藏清�
   draft.lists[0]!.hidden = true
   const next = await made.page<Account>('save_settings', { draft })
   expect(next.lists[0]).toMatchObject({ id: 'L1', path: first.lists[0]!.path, hidden: true, numberField: 'num' })
-  expect(made.calls.every(({ cmd }) => cmd === 'task custom_fields list')).toBe(true)
+  expect(made.calls.every(({ cmd, params }) => cmd === 'task custom_fields list' ||
+    cmd === 'task tasklists tasks' && params.tasklist_guid !== 'L1')).toBe(true)
   await expect(made.page('refresh_lists', { profile: first.profile, revision: draft.revision })).rejects.toThrow('其他窗口更新')
 })
 
@@ -256,6 +257,7 @@ it('其他窗口保存后，旧版本的字段查找与创建在读取前被拒�
   const draft = structuredClone(first)
   draft.lists[0]!.hidden = true
   await made.page('save_settings', { draft })
+  made.calls.length = 0
   for (const [operation, extra] of [['discover_session', {}], ['setup_field', { list: 'L3', confirm: true }]] as const) {
     await expect(made.page(operation, { profile: first.profile, revision: first.revision, ...extra })).rejects.toThrow('其他窗口更新')
   }

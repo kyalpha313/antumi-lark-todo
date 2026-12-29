@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import type { Board } from '../row.js'
+import type { Board, Family } from '../row.js'
 import { account, CHILD, legacy, makeTask, setup, T } from '../test-setup.js'
 
 const { connect } = vi.hoisted(() => ({ connect: vi.fn() }))
@@ -12,6 +12,8 @@ class Node {
   value = ''
   disabled = false
   open = false
+  className = ''
+  oncancel?: (event: { preventDefault(): void }) => void
   content = ''
   onclick?: () => void
   oninput?: () => void
@@ -21,12 +23,16 @@ class Node {
   readonly events = new Map<string, () => void>()
   constructor(readonly tag: string) {}
   get textContent(): string { return this.content + this.children.map((child) => child.textContent).join('') }
-  set textContent(text: string) { this.content = text }
+  set textContent(text: string) { this.replaceChildren(); this.content = text }
   get isConnected(): boolean { return this.tag === 'root' || Boolean(this.parent?.isConnected) }
   dataset: Record<string, string> = {}
   hidden = false
   attributes = new Map<string, string>()
   setAttribute(key: string, value: string) { this.attributes.set(key, value) }
+  scrollTop = 0
+  clientWidth = 1152
+  scrollIntoView() {}
+  querySelectorAll(tag: string) { return [...this.walk()].filter(node => node.tag === tag) }
   contains(node: Node) { return [...this.walk()].includes(node) }
   focus() { (globalThis as unknown as { document: { activeElement: Node } }).document.activeElement = this }
   addEventListener(name: string, listener: () => void) { this.events.set(name, listener) }
@@ -63,17 +69,32 @@ class Node {
   }
 }
 
-afterEach(() => vi.unstubAllGlobals())
+const inflight = new Set<Promise<unknown>>()
+afterEach(async () => {
+  // Let the final snapshot and its session checks settle before removing the fake document.
+  do {
+    await Promise.allSettled(inflight)
+    await new Promise<void>(resolve => setImmediate(resolve))
+  } while (inflight.size)
+  vi.unstubAllGlobals()
+})
 
-async function mount(call: (method: string, args?: Record<string, unknown>) => Promise<unknown>, state?: unknown, setState = (_state: unknown) => {}) {
+async function mount(call: (method: string, args?: Record<string, unknown>) => Promise<unknown>, state?: unknown, setState = (_state: unknown) => {}, on?: (name: string, fn: (event: { data: { conversationId: string } }) => void) => void) {
   vi.resetModules()
   const root = new Node('root')
+  const events = new Map<string, () => void>()
   vi.stubGlobal('HTMLButtonElement', Node)
-  vi.stubGlobal('document', { createElement: (tag: string) => new Node(tag), getElementById: () => root, addEventListener() {} })
+  vi.stubGlobal('document', { createElementNS: (_: string, tag: string) => new Node(tag), createElement: (tag: string) => new Node(tag), getElementById: () => root,
+    querySelector: () => [...root.walk()].find(node => node.tag === 'dialog' && node.open),
+    addEventListener: (type: string, fn: () => void) => events.set(type, fn) })
   vi.stubGlobal('Option', class extends Node {
     constructor(label: string, value: string) { super('option'); this.textContent = label; this.value = value }
   })
-  connect.mockResolvedValue({ call, state, setState })
+  connect.mockResolvedValue({ call(method: string, args?: Record<string, unknown>) {
+    const response = call(method, args)
+    inflight.add(response)
+    return response.finally(() => inflight.delete(response))
+  }, state, setState, open: vi.fn(), on })
   const entry = './main.js'
   await import(entry)
   return root
@@ -159,12 +180,13 @@ it('同名档案取消后换身份重开，清单预览和保存只使用新身�
 
 it('保存同一档案的隐藏范围立即请求新视图，并忽略较早的列表响应', async () => {
   const made = setup({ first: account() })
+  await made.plugin.schedule('sync')
   let listCalls = 0
   let release: (() => void) | undefined
   let oldReply: Promise<unknown> | undefined
   const root = await mount(async (method, args) => {
     if (method !== 'list' || args?.snapshot) return made.page(method, args)
-    if (++listCalls === 2) {
+    if (++listCalls === 1) {
       oldReply = made.page(method, args)
       await new Promise<void>((resolve) => { release = resolve })
       return oldReply
@@ -185,7 +207,7 @@ it('保存同一档案的隐藏范围立即请求新视图，并忽略较早的�
     await press(root, '保存并使用此档案')
     await shows(root, '已保存设置')
     await shows(root, '没有未完成的待办')
-    expect(listCalls).toBe(3)
+    expect(listCalls).toBe(1)
   } finally { release?.() }
   await new Promise<void>((resolve) => setImmediate(resolve))
   expect(root.textContent).not.toContain('测试任务')
@@ -198,6 +220,7 @@ it('首次读取失败仍可导入旧档案，导入后刷新失败也不恢复�
     if (method === 'list' && made.local.get('v4:active')) throw new Error('测试导入后刷新失败')
     return made.page(method, args)
   })
+  await press(root, '立即刷新')
   await shows(root, '测试首次读取失败')
   await press(root, '核对旧版设置')
   const save = await getButton(root, '确认导入并保存')
@@ -228,13 +251,14 @@ it('旧版快照补齐后仍为只读，折叠、焦点及顶层计数随刷新�
     fold.focus()
     fold.click()
   } finally { resolve() }
-  await shows(root, '上次同步成功')
+  await press(root, '刷新')
+  await shows(root, '上次同步 ')
   const header = await getButton(root, '清单一1')
   expect(header.attributes.get('aria-expanded')).toBe('false')
   expect((globalThis as unknown as {document: {activeElement: Node}}).document.activeElement).toBe(header)
   expect(root.textContent).toContain('核对旧版设置')
   const reopened = await mount(made.page, state)
-  await shows(reopened, '上次同步成功')
+  await shows(reopened, '上次同步 ')
   const restored = await getButton(reopened, '清单一1')
   expect(restored.attributes.get('aria-expanded')).toBe('false')
   const before = made.calls.length
@@ -259,19 +283,24 @@ it('未赋值任务直接显示领取和忽略，预览无人工核实，仅关�
     if (!task.custom_fields[0]?.text_value) delete task.custom_fields
     return task
   }
+  await made.plugin.schedule('sync')
   let submitted = false
   let refreshing = false
+  let reloaded = false
   let resume!: () => void
   const gate = new Promise<void>(resolve => { resume = resolve })
   const root = await mount(async (method, args) => {
     if (method === 'claim') submitted = true
-    if (submitted && method === 'list' && !args?.snapshot) {
+    if (submitted && method === 'list' && args?.snapshot) {
       refreshing = true
       await gate
+      const result = await made.page(method, args)
+      reloaded = true
+      return result
     }
     return made.page(method, args)
   })
-  await shows(root, '上次同步成功')
+  await shows(root, '上次同步 ')
   await shows(root, '待领取')
   expect(root.textContent).not.toMatch(/查看状态|待核实|核实并领取/)
   expect((await getButton(root, '忽略')).disabled).toBe(false)
@@ -290,14 +319,15 @@ it('未赋值任务直接显示领取和忽略，预览无人工核实，仅关�
   submit.click()
   try {
     await vi.waitFor(() => expect(refreshing).toBe(true))
-    expect(root.textContent).toContain('正在同步飞书任务')
+    expect(root.textContent).not.toContain('正在同步飞书任务')
     expect([...root.walk()].some(n => n.tag === 'button' && n.textContent === '打开会话' && !n.disabled)).toBe(true)
   } finally { resume() }
-  await vi.waitFor(() => expect(root.textContent).not.toContain('正在同步飞书任务'))
+  await vi.waitFor(() => expect(reloaded).toBe(true))
+  expect(root.textContent).not.toContain('正在同步飞书任务')
   expect((await getButton(root, '打开会话')).disabled).toBe(false)
   expect(made.calls.filter(c => c.cmd === 'task tasks patch')).toHaveLength(1)
 })
-it('浏览页自动续读，首批能操作，完成后才显示总数', async () => {
+it('浏览页仅手动刷新续读，首批能操作，完成后才显示总数', async () => {
   const made = setup({ listing: 'section', pageSize: 50 })
   for (let i = 1; i < 40; i++) made.fixture().set('77777777-2222-4333-8444-' + String(i).padStart(12, '0'), makeTask())
   let release!: () => void
@@ -307,12 +337,13 @@ it('浏览页自动续读，首批能操作，完成后才显示总数', async (
     if (method === 'list' && args?.nextBatch) { batches.push(args.nextBatch); await gate }
     return made.page(method, args)
   })
+  await press(root, '立即刷新')
   try {
-    await shows(root, '正在分批核实任务')
-    expect(root.textContent).toContain('清单一—')
+    await shows(root, '正在首次同步')
+    await shows(root, '清单一—')
     expect((await getButton(root, '领取')).disabled).toBe(false)
   } finally { release() }
-  await vi.waitFor(() => expect(root.textContent).toContain('上次同步成功'), { timeout: 5000 })
+  await vi.waitFor(() => expect(root.textContent).toContain('上次同步 '), { timeout: 5000 })
   expect(root.textContent).toContain('清单一40')
   expect(root.textContent).not.toContain('待核实')
   expect(new Set(batches).size).toBe(2)
@@ -320,12 +351,13 @@ it('浏览页自动续读，首批能操作，完成后才显示总数', async (
 it('单条详情失败时在原行显示原因和重试操作', async () => {
   const made = setup({ listing: 'section' })
   made.detailFieldsOmitted.add(T)
+  await made.plugin.schedule('sync')
   const root = await mount(async (method, args) => {
     if (method === 'detail') throw new Error('403 无读取权限')
     return made.page(method, args)
   })
   await shows(root, '状态未更新')
-  expect(root.textContent).not.toContain('同步成功')
+  expect(root.textContent).toContain('上次同步 ')
   await press(root, '查看状态')
   await shows(root, '403 无读取权限')
   expect((await getButton(root, '查看状态')).disabled).toBe(false)
@@ -345,12 +377,13 @@ it('多批未赋值任务首批可领取，整页无核实按钮，已有会话�
     if (method === 'list' && args?.nextBatch) await gate
     return made.page(method, args)
   })
+  await press(root, '立即刷新')
   try {
-    await vi.waitFor(() => expect(root.textContent).toContain('正在分批核实任务'), { timeout: 6000 })
-    expect(root.textContent).toContain('待领取')
+    await vi.waitFor(() => expect(root.textContent).toContain('正在首次同步'), { timeout: 6000 })
+    await vi.waitFor(() => expect(root.textContent).toContain('待领取'), { timeout: 6000 })
     expect(root.textContent).not.toMatch(/核实并领取|查看状态/)
   } finally { release() }
-  await vi.waitFor(() => expect(root.textContent).toContain('上次同步成功'), { timeout: 8000 })
+  await vi.waitFor(() => expect(root.textContent).toContain('上次同步 '), { timeout: 8000 })
   const buttons = [...root.walk()].filter(n => n.tag === 'button')
   expect(buttons.filter(n => n.textContent === '领取')).toHaveLength(39)
   expect(buttons.filter(n => n.textContent === '忽略')).toHaveLength(39)
@@ -381,6 +414,7 @@ it.each(['未配置', '未挂载'])('40 条任务字段%s，只按清单提示�
   made.fields.delete('L1')
   for (let i = 1; i < 40; i++) made.fixture().set('77777777-2222-4333-8444-' + String(i).padStart(12, '0'), makeTask({ version: '42', field: false }))
   const root = await mount((method, args) => made.page(method, args))
+  await press(root, '立即刷新')
   const count = (text: string) => [...root.walk()].filter(n => n.tag === 'button' && n.textContent === text).length
   await vi.waitFor(() => expect(count('领取')).toBe(40), { timeout: 8000 })
   expect(count('忽略')).toBe(40)
@@ -409,6 +443,7 @@ it('省略值关联超时后，在任务行核实并复用原会话，不重复�
     return task
   }
   made.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('关联超时') })
+  await made.plugin.schedule('sync')
   const root = await mount(made.page)
   const agree = () => {
     for (const item of root.walk()) {
@@ -448,11 +483,19 @@ it.each(['忽略', '恢复'])('本地变更%s期间保留其余 39 个可操作�
   if (restore) for (const task of tasks) await made.page('ignore', { task })
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
+  await made.plugin.schedule('sync')
   let changed = false
   let waiting = false
+  let delivered = false
   const root = await mount(async (method, args) => {
     if (method === (restore ? 'restore' : 'ignore')) changed = true
-    if (changed && method === 'list' && !args?.snapshot) { waiting = true; await gate }
+    if (changed && method === 'list' && args?.snapshot) {
+      waiting = true
+      await gate
+      const response = await made.page(method, args)
+      delivered = true
+      return response
+    }
     return made.page(method, args)
   })
   const buttons = () => [...root.walk()].filter(n => n.tag === 'button' && n.textContent === action && !n.disabled)
@@ -463,18 +506,486 @@ it.each(['忽略', '恢复'])('本地变更%s期间保留其余 39 个可操作�
     await vi.waitFor(() => expect(waiting).toBe(true))
     expect(buttons().length).toBe(39)
   } finally { release() }
-  await vi.waitFor(async () => expect((await getButton(root, '刷新')).disabled).toBe(false), { timeout: 6000 })
+  await vi.waitFor(() => expect(delivered).toBe(true))
+  await vi.waitFor(async () => expect((await getButton(root, '刷新')).attributes.get('aria-busy')).toBe('false'), { timeout: 6000 })
   expect(buttons().length).toBe(39)
 })
 
 it('无字段读取权限时可本地忽略，不能领取', async () => {
   const made = setup({ listing: 'section', task: { version: '42', field: false } })
   made.limits.push({ cmd: 'task custom_fields list', remaining: 10, error: new Error('403') })
+  await made.plugin.schedule('sync')
   const root = await mount(made.page)
   await shows(root, '无法读取清单字段')
   expect([...root.walk()].some(n => n.tag === 'button' && n.textContent === '领取')).toBe(false)
   await press(root, '忽略')
   await shows(root, '已忽略「测试任务」')
-  await vi.waitFor(async () => expect((await getButton(root, '刷新')).disabled).toBe(false))
+  await vi.waitFor(async () => expect((await getButton(root, '刷新')).attributes.get('aria-busy')).toBe('false'))
   expect(made.calls.some(c => c.cmd === 'task tasks patch')).toBe(false)
+})
+
+it('开页、切视图、会话事件只查本机，按 ID 去重，失败保留会话入口', async () => {
+  const made = setup({ listing: 'complete', task: { session: '原名｜c1' } })
+  made.fixture().set(CHILD, makeTask({ session: '原名｜c1' }))
+  await made.plugin.schedule('sync')
+  const calls = made.calls.length
+  const handlers = new Map<string, (event: { data: { conversationId: string } }) => void>()
+  const root = await mount(made.page, undefined, undefined, (name, fn) => handlers.set(name, fn))
+  await shows(root, '打开会话')
+  const hostReads = () => made.plugin.calls.filter(c => c.method === 'conversations.get').length
+  await vi.waitFor(() => expect(hostReads()).toBe(1))
+  const event = { data: { conversationId: 'c1' } }
+  const chat = made.chats.get('c1')!
+  chat.state = 'waiting'
+  handlers.get('request.waiting')!(event)
+  await shows(root, '等你回复')
+  expect(hostReads()).toBe(2)
+  handlers.get('turn.ended')!(event)
+  await vi.waitFor(() => expect(hostReads()).toBe(3))
+  expect(root.textContent).toContain('等你回复')
+  chat.state = 'idle'
+  handlers.get('turn.ended')!(event)
+  await vi.waitFor(() => expect(root.textContent).not.toContain('等你回复'))
+  made.chats.delete('c1')
+  handlers.get('request.waiting')!(event)
+  await vi.waitFor(() => expect(hostReads()).toBe(5))
+  expect((await getButton(root, '打开会话')).disabled).toBe(false)
+  await press(root, '最近完成')
+  await shows(root, '最近没有完成的待办')
+  await press(root, '未完成')
+  await shows(root, '打开会话')
+  expect(made.calls).toHaveLength(calls)
+})
+
+it('领取预览遭遇 401 立即关闭弹窗并撤下旧行，恢复授权后手动刷新', async () => {
+  const made = setup({ listing: 'complete', task: { title: '失效前的合成任务' } })
+  await made.plugin.schedule('sync')
+  const root = await mount(made.page)
+  await shows(root, '失效前的合成任务')
+  made.limits.push({ cmd: 'task tasks get', remaining: 1, error: new Error('HTTP 401 unauthorized') })
+  await press(root, '领取')
+  await shows(root, '档案授权已失效')
+  expect(root.textContent).not.toContain('失效前的合成任务')
+  expect([...root.walk()].some(n => n.tag === 'dialog' && n.open)).toBe(false)
+  await press(root, '刷新')
+  await shows(root, '失效前的合成任务')
+})
+
+const area = (root: Node, name: string) => find(root, n => n.className === name)
+const focused = () => (globalThis as unknown as { document: { activeElement: Node } }).document.activeElement
+const settled = (root: Node) => vi.waitFor(async () => expect((await getButton(root, '刷新')).attributes.get('aria-busy')).toBe('false'))
+
+it('双行列表分组和日期置于状态旁，标题预览与直达飞书分开，连续阅读只遍历展开清单中的主项', async () => {
+  const m = setup({ listing: 'complete', task: { title: 'A 主项', description: '主项说明', comments: ['合成评论'] } })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: 'A 子项', description: '子项正文' }))
+  const other = '22222222-2222-4333-8444-555555555555'
+  m.fixture().set(other, makeTask({ title: 'B 主项' }))
+  m.fixture().set('22222222-2222-4333-8444-555555555556', makeTask({ title: '折叠的清单', where: [{ list: 'L2', group: 'G2' }] }))
+  const requests: unknown[] = []
+  await m.plugin.schedule('sync')
+  const root = await mount(async (name, args) => {
+    if (name.startsWith('inbox_')) requests.push([name, args?.task])
+    return m.page(name, args)
+  })
+  await shows(root, 'A 主项')
+  await settled(root)
+  expect((await area(root, 'meta')).textContent).toContain('待领取分组一')
+  expect(root.textContent).not.toContain('选择子项一起忽略')
+  const list = await area(root, 'inbox-list')
+  list.scrollTop = 42
+  await press(root, '清单二1')
+  await press(root, '在飞书打开 · A 主项')
+  expect((await connect.mock.results.at(-1)!.value).open).toHaveBeenCalledWith('https://example.test/task?guid=' + T)
+  expect(requests).toEqual([])
+  await press(root, '子任务 1')
+  await shows(root, 'A 子项')
+  await press(root, 'A 主项')
+  const side = await area(root, 'reader-side')
+  await shows(side, '主项说明')
+  expect(side.hidden).toBe(false)
+  await press(list, 'A 子项')
+  expect(focused().className).toBe('reader-child selected')
+  expect(requests).toEqual([['inbox_detail', T]])
+  await press(side, '展开说明')
+  await shows(side, '子项正文')
+  await press(side, '收起说明')
+  await press(side, '展开说明')
+  expect(requests).toEqual([['inbox_detail', T], ['inbox_detail', CHILD]])
+  await press(side, '主任务评论')
+  await shows(side, '合成评论')
+  expect(requests.at(-1)).toEqual(['inbox_comments', T])
+  await press(side, '下一条')
+  await shows(side, 'B 主项')
+  expect((await getButton(side, '下一条')).disabled).toBe(true)
+  await press(side, '关闭详情')
+  expect(focused().textContent).toBe('B 主项')
+  expect(list.scrollTop).toBe(42)
+})
+
+it('窄屏从子项进入同一弹窗，评论失败可重试，取消回焦对应标题', async () => {
+  const m = setup({ listing: 'complete', task: { comments: ['合成评论乙'] } })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: '可定位的项' }))
+  let attempts = 0
+  await m.plugin.schedule('sync')
+  const root = await mount(async (name, args) => {
+    if (name === 'inbox_comments' && !attempts++) throw new Error('合成读取异常')
+    return m.page(name, args)
+  })
+  const layout = await area(root, 'inbox-layout')
+  layout.clientWidth = 959
+  await press(root, '子任务 1')
+  await press(root, '可定位的项')
+  const modal = await area(root, 'reader-modal')
+  await shows(modal, '第一行')
+  expect(modal.open).toBe(true)
+  expect(focused().className).toBe('reader-child selected')
+  await press(modal, '主任务评论')
+  await shows(modal, '合成读取异常')
+  await press(modal, '重试')
+  await shows(modal, '合成评论乙')
+  modal.oncancel?.({ preventDefault() {} })
+  expect(modal.open).toBe(false)
+  expect(focused().textContent).toBe('可定位的项')
+})
+
+it('旧主任务详情迟到不覆盖新任务，已完成无会话时底部不显示领取', async () => {
+  const m = setup({ listing: 'complete', task: { title: 'A 旧主项', description: '已过期的正文' } })
+  m.fixture().set(CHILD, makeTask({ title: 'B 新主项', description: '当前正文' }))
+  m.fixture().set('22222222-2222-4333-8444-555555555555', makeTask({ title: '已完成无会话', completedAt: Date.now() }))
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  await m.plugin.schedule('sync')
+  const root = await mount(async (name, args) => {
+    const value = await m.page(name, args)
+    if (name === 'inbox_detail' && args?.task === T) await gate
+    return value
+  })
+  await press(root, 'A 旧主项')
+  await press(root, '下一条')
+  const side = await area(root, 'reader-side')
+  await shows(side, '当前正文')
+  release()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(side.textContent).not.toContain('已过期的正文')
+  await press(root, '最近完成')
+  await press(root, '已完成无会话')
+  await shows(side, '第一行')
+  expect(side.textContent).not.toMatch(/领取|打开会话|忽略/)
+})
+
+it('整组忽略失败可重试，忽略后可按条恢复，保留项在原主任务中定位', async () => {
+  const m = setup({ listing: 'complete' })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: '保留的项', session: '已领取｜c1' }))
+  m.fixture().set('22222222-2222-4333-8444-555555555555', makeTask({ parent: T, title: '可忽略的项' }))
+  let failed = false
+  await m.plugin.schedule('sync')
+  const root = await mount(async (name, args) => {
+    if (name === 'ignore' && !failed) { failed = true; throw new Error('合成分页错误') }
+    return m.page(name, args)
+  })
+  await press(root, '忽略')
+  await shows(root, '合成分页错误')
+  await press(root, '重试忽略')
+  await shows(root, '1 条进行中的子任务仍保留在列表')
+  await settled(root)
+  expect(focused().textContent).toBe('保留的项')
+  await press(root, '保留的项')
+  const side = await area(root, 'reader-side')
+  await shows(side, '第一行')
+  expect(side.textContent).toContain('主任务已忽略')
+  expect(side.textContent).toContain('打开会话')
+  await press(root, '已忽略')
+  await press(root, '本次一同忽略 1 项')
+  await press(root, '恢复此项')
+  await shows(root, '已恢复')
+  await settled(root)
+  expect(root.textContent).not.toContain('恢复整组')
+  await press(root, '恢复')
+  await shows(root, '没有已忽略的待办')
+  await settled(root)
+})
+
+it('预览回写主项与子项，单项刷新同步解除关联，关闭后保留且不重读列表', async () => {
+  const m = setup({ listing: 'complete', task: { title: '预览主项', version: '101' } })
+  const parent = m.fixture().get(T)!
+  const kid = makeTask({ parent: T, title: '预览子项', version: '101', where: [] })
+  m.fixture().set(CHILD, kid)
+  const calls: string[] = []
+  await m.plugin.schedule('sync')
+  const root = await mount((method, args) => { calls.push(method); return m.page(method, args) })
+  await settled(root)
+  const list = await area(root, 'inbox-list')
+  await press(list, '子任务 1')
+  await shows(list, '预览子项')
+  calls.length = 0
+  Object.assign(parent, { session: '合成会话｜c2', version: '102' })
+  await press(list, '预览主项')
+  const panel = await area(root, 'reader-side')
+  await shows(panel, '第一行')
+  expect(panel.textContent).toContain('打开会话')
+  expect((await area(list, 'action')).textContent).toBe('打开会话')
+  await press(panel, '关闭详情')
+  expect((await area(list, 'action')).textContent).toBe('打开会话')
+  await press(list, '预览子项')
+  await shows(panel, '第一行')
+  Object.assign(kid, { session: '子会话｜c1', version: '102', description: '子项最新正文' })
+  await press(panel, '展开说明')
+  await shows(panel, '子项最新正文')
+  expect((await area(list, 'children')).textContent).toContain('打开会话')
+  Object.assign(parent, { session: '', version: '103', description: '解除后正文' })
+  Object.assign(kid, { title: '子项新标题', version: '103' })
+  await press(panel, '仅刷新当前主任务')
+  await shows(panel, '解除后正文')
+  for (const node of [list, panel]) {
+    expect(node.textContent).toContain('子项新标题')
+    expect(node.textContent).toContain('领取忽略')
+  }
+  await press(panel, '关闭详情')
+  expect((await area(list, 'action')).textContent).toBe('领取忽略')
+  expect(calls).toEqual(Array(4).fill('inbox_detail'))
+})
+
+function gate() {
+  let release!: () => void
+  const wait = new Promise<void>(resolve => { release = resolve })
+  return { wait, release }
+}
+
+it('切换标签后接续已展开分支，同一版本只发一次请求，失败保留重试入口', async () => {
+  for (const fail of [false, true]) {
+    const m = setup({ listing: 'complete' })
+    m.fixture().set(CHILD, makeTask({ parent: T, title: '可接续的子项' }))
+    const started = gate(), reply = gate()
+    let requests = 0
+    await m.plugin.schedule('sync')
+    const root = await mount(async (method, args) => {
+      if (method === 'family' && ++requests === 1) {
+        started.release()
+        await reply.wait
+        if (fail) throw new Error('合成子项错误')
+      }
+      return m.page(method, args)
+    })
+    await settled(root)
+    await press(root, '子任务 1')
+    await started.wait
+    await press(root, '最近完成')
+    await settled(root)
+    reply.release()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(root.textContent).not.toMatch(/合成子项错误|可接续的子项/)
+    await press(root, '未完成')
+    await settled(root)
+    if (fail) {
+      await shows(root, '合成子项错误')
+      await press(root, '重试子任务')
+    }
+    await shows(root, '可接续的子项')
+    expect(requests).toBe(fail ? 2 : 1)
+  }
+})
+
+it('预览中的同版本任务随宿主等待、解除关联和较新领取结果更新操作', async () => {
+  const m = setup({ listing: 'complete', task: { session: '合成会话｜c1', version: '111' } })
+  const initial = await m.page<Board>('list')
+  let board = initial
+  const root = await mount((method, args) => method === 'list' ? Promise.resolve(board) : m.page(method, args))
+  await settled(root)
+  const list = await area(root, 'inbox-list')
+  const panel = await area(root, 'reader-side')
+  await press(list, '测试任务')
+  await shows(panel, '第一行')
+  const row = initial.rows[0]!
+  m.chats.get('c1')!.state = 'waiting'
+  board = { ...initial, rows: [{ ...row, conversation: { ...row.conversation!, waiting: true } }] }
+  await press(root, '刷新')
+  await settled(root)
+  for (const node of [list, panel]) await shows(node, '等你回复')
+  board = { ...initial, rows: [{ ...row, claimVersion: 5, claimOwner: null, conversation: null, stage: '待领取' }] }
+  await press(root, '刷新')
+  await settled(root)
+  for (const node of [list, panel]) {
+    expect(node.textContent).toContain('领取忽略')
+    expect(node.textContent).not.toContain('打开会话')
+  }
+  board = { ...initial, rows: [{ ...row, claimVersion: 6, claimFeedback: {
+    stage: '领取', kind: 'linked', version: 6, sequence: 2, message: '最新反馈', conversation: 'c1' } }] }
+  await press(root, '刷新')
+  await settled(root)
+  await press(panel, '仅刷新当前主任务')
+  await shows(panel, '任务状态已变化')
+  for (const node of [list, panel]) {
+    expect(node.textContent).toContain('最新反馈')
+    expect(node.textContent).toContain('打开会话')
+    expect(node.textContent).not.toContain('领取忽略')
+  }
+})
+
+it('较晚返回的旧预览不能覆盖已核实的会话，任务完成时同步从未完成和预览移除', async () => {
+  const m = setup({ listing: 'section', task: { description: '旧预览说明' } })
+  m.detailFieldsOmitted.add(T)
+  const started = gate(), reply = gate()
+  await m.plugin.schedule('sync')
+  const root = await mount(async (method, args) => {
+    const value = await m.page(method, args)
+    if (method === 'inbox_detail') { started.release(); await reply.wait }
+    return value
+  })
+  await settled(root)
+  const list = await area(root, 'inbox-list')
+  const panel = await area(root, 'reader-side')
+  await press(list, '测试任务')
+  await started.wait
+  m.detailFieldsOmitted.delete(T)
+  Object.assign(m.fixture().get(T)!, { session: '刚关联｜c2', version: '111' })
+  expect(list.textContent).toContain('查看状态')
+  await press(list, '查看状态')
+  await shows(list, '打开会话')
+  reply.release()
+  await shows(panel, '打开会话')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(root.textContent).not.toMatch(/旧预览说明|领取忽略/)
+  expect(panel.textContent).toContain('仅刷新当前主任务')
+  Object.assign(m.fixture().get(T)!, { version: '112', completedAt: Date.now() })
+  await press(panel, '仅刷新当前主任务')
+  await shows(list, '没有未完成的待办')
+  expect(panel.hidden).toBe(true)
+})
+
+it('忽略另一主项后切走并返回，已展开分支仍保留且不会重复查询', async () => {
+  const m = setup({ listing: 'complete', task: { title: 'A 留下' } })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: '待补读子项' }))
+  m.fixture().set('22222222-2222-4333-8444-555555555555', makeTask({ title: 'B 移除' }))
+  let calls = 0
+  await m.plugin.schedule('sync')
+  const root = await mount(async (method, args) => {
+    const value = await m.page(method, args)
+    if (method === 'family') calls++
+    return value
+  })
+  await settled(root)
+  await press(root, '子任务 1')
+  await shows(root, '待补读子项')
+  const b = await find(root, node => node.className === 'row' && node.textContent.includes('B 移除'))
+  await press(b, '忽略')
+  await shows(root, '已忽略「B 移除」')
+  await press(root, '最近完成')
+  await settled(root)
+  await press(root, '未完成')
+  await settled(root)
+  await shows(root, '待补读子项')
+  expect(calls).toBe(1)
+  expect((await area(root, 'inbox-list')).textContent).not.toContain('B 移除')
+})
+
+it('同档案可见范围改变后，旧分支与预览都不能写回新范围或自动再查', async () => {
+  const m = setup({ listing: 'complete', task: { description: '旧范围正文' } })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: '旧范围子项' }))
+  let board = await m.page<Board>('list')
+  const ready = gate(), reply = gate()
+  let reads = 0
+  const root = await mount(async (method, args) => {
+    if (method === 'list') return board
+    const result = await m.page(method, args)
+    if (method === 'family' || method === 'inbox_detail') {
+      if (++reads === 2) ready.release()
+      await reply.wait
+    }
+    return result
+  })
+  await settled(root)
+  await press(root, '子任务 1')
+  await press(root, '测试任务')
+  await ready.wait
+  board = { ...board, scope: 'new', visibility: 'new' }
+  await press(root, '刷新')
+  await settled(root)
+  reply.release()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect((await area(root, 'reader-side')).hidden).toBe(true)
+  expect(root.textContent).not.toContain('旧范围')
+  expect(reads).toBe(2)
+})
+
+it('旧预览附带的子树迟到时保留后发的展开结果和最新子项操作', async () => {
+  const m = setup({ listing: 'complete' })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: '旧分支' }))
+  const ready = gate(), reply = gate()
+  await m.plugin.schedule('sync')
+  const root = await mount(async (method, args) => {
+    const result = await m.page(method, args)
+    if (method === 'inbox_detail') { ready.release(); await reply.wait }
+    if (method === 'family') {
+      const family = result as Family
+      return { ...family, rows: family.rows.map(row => ({ ...row, title: '新分支', stage: '进行中',
+        conversation: { id: 'c1', title: '合成会话', waiting: false, gone: false } })) }
+    }
+    return result
+  })
+  await settled(root)
+  await press(root, '测试任务')
+  await ready.wait
+  await press(root, '子任务 1')
+  await shows(root, '新分支')
+  reply.release()
+  const panel = await area(root, 'reader-side')
+  await shows(panel, '第一行')
+  for (const node of [panel, await area(root, 'inbox-list')]) {
+    expect(node.textContent).toContain('新分支')
+    expect(node.textContent).toContain('打开会话')
+    expect(node.textContent).not.toContain('旧分支')
+  }
+})
+
+it('本地忽略取消在途分支时，同版本快照只补一次仍缺失的展开结果', async () => {
+  const m = setup({ listing: 'complete', task: { title: 'A 展开' } })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: '恢复分支' }))
+  const other = '22222222-2222-4333-8444-555555555555'
+  m.fixture().set(other, makeTask({ title: 'B 忽略' }))
+  let board = await m.page<Board>('list')
+  const started = gate(), reply = gate()
+  let reads = 0
+  const root = await mount(async (method, args) => {
+    if (method === 'list') return board
+    if (method === 'ignore') {
+      board = { ...board, rows: board.rows.filter(item => item.guid !== other) }
+      return { tasks: [other], undo: 'local', kept: {} }
+    }
+    const result = await m.page(method, args)
+    if (method === 'family' && ++reads === 1) {
+      started.release()
+      await reply.wait
+      throw new Error('已取消的分支异常')
+    }
+    return result
+  })
+  await settled(root)
+  await press(root, '子任务 1')
+  await started.wait
+  await press(await find(root, node => node.className === 'row' && node.textContent.includes('B 忽略')), '忽略')
+  await shows(root, '恢复分支')
+  reply.release()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(root.textContent).not.toContain('已取消的分支异常')
+  expect(reads).toBe(2)
+})
+
+it('子项单独忽略后撤销，已展开的树原位恢复，不重拉列表', async () => {
+  const m = setup({ listing: 'complete', task: { title: '保留的主项' } })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: '单独操作的子项', where: [] }))
+  await m.plugin.schedule('sync')
+  const start = m.calls.length
+  const root = await mount((name, args) => m.page(name, args))
+  await settled(root)
+  await press(root, '子任务 1')
+  const branch = await find(root, node => node.className === 'row' && node.textContent.includes('单独操作的子项'))
+  await press(branch, '忽略')
+  await shows(root, '已忽略「单独操作的子项」')
+  await settled(root)
+  const list = await area(root, 'inbox-list')
+  expect(list.textContent).not.toContain('单独操作的子项')
+  await press(root, '撤销')
+  await shows(root, '已恢复')
+  await shows(list, '单独操作的子项')
+  expect(m.calls.slice(start).filter(c => c.cmd === 'task tasklists tasks')).toHaveLength(0)
 })

@@ -22,6 +22,7 @@ function holdReply(made: ReturnType<typeof setup>, command: string) {
   const waiting = new Promise<void>((resolve) => { release = resolve })
   made.reply.after = async (args) => {
     if (args.slice(0, 3).join(' ') !== command) return
+    made.reply.after = async () => {} // Only hold the original request. Initialization is independent.
     entered()
     await waiting
   }
@@ -206,6 +207,8 @@ it.each(['create', 'bind', 'verify'] as const)('领取在%s阶段失去身份时
   identity = 'subject-A'
   if (stage !== 'create') {
     afterPatch = false
+    await expect(made.preview()).rejects.toThrow(/授权已失效/)
+    await made.page('list', { client: true, refresh: true })
     expect(await made.claim(await made.preview())).toMatchObject({ conversation: 'new-1' })
     expect(writes(made)).toHaveLength(1)
     expect(hostWrites(made).map(({ method }) => method)).toEqual(['conversations.create', 'conversations.send'])

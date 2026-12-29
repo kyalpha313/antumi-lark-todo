@@ -373,7 +373,12 @@
         }
       }
     ],
+    "events": ["request.waiting", "turn.ended"],
     "schedules": [
+      {
+        "id": "sync",
+        "every": 5
+      },
       {
         "id": "archive",
         "every": 360

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { scope, type Context } from './config.js'
 import type { Account } from './row.js'
 import { storage } from './storage.js'
@@ -7,17 +8,20 @@ export const generationKey = (profile: string) => scope(profile) + 'view-generat
 const DETAIL_TTL = 10 * 60_000
 const DETAIL_LIMIT = 512
 
-export function invalidateViews(context: Context, profile: string, localOnly = false): void {
-  if (!localOnly) storage(context).update(scope(profile) + 'detail-generation', value => Number(value ?? 0) + 1)
-  storage(context).update(generationKey(profile), (value) => Number(value ?? 0) + 1)
+// Revisions still guard writes. A row edit never changes who may see the board.
+export function invalidateViews(context: Context, profile: string): void {
+  const local = storage(context)
+  local.update(generationKey(profile), value => Number(value ?? 0) + 1)
 }
 
-export function viewScope(context: Context, account: Account, visibilityOnly = false): string {
-  const generation = visibilityOnly ? null : Number(storage(context).get(generationKey(account.profile)) ?? 0)
-  return JSON.stringify([3, account.profile, account.revision, account.legacySource, account.sessionField, account.prefs.recent, account.prefs.zone, generation, ...(account.profileIdentity ? [account.profileIdentity] : [])])
+export function viewScope(context: Context, account: Account): string {
+  const visible = account.lists.filter(list => !list.hidden && !list.missing).map(list => list.id).sort()
+  const epoch = storage(context).get(scope(account.profile) + 'access-epoch')
+  return createHash('sha256').update(JSON.stringify([4, context.dataDir, account.profile, account.legacySource,
+    account.profileIdentity, visible, epoch])).digest('hex')
 }
 
-function displayEvidence(task: Task, account: Account) {
+export function displayEvidence(task: Task, account: Account) {
   const { guid, version, exact, detail, where, knownGroups, membershipsKnown, groupKnown, hasFields, fieldsReported,
     completionKnown, titleKnown, title, completedAt, url, urlKnown, parent, parentKnown, children } = task
   const timestamp = Number(task.due?.timestamp)
@@ -45,8 +49,7 @@ export function viewEvidence(context: Context, account: Account) {
   const namespace = scope(account.profile)
   const signature = viewScope(context, account)
   // Local ignore/restore changes board membership only, never the remote detail.
-  const detailScope = JSON.stringify([account.profile, account.revision, account.legacySource, account.sessionField,
-    account.profileIdentity, account.prefs.zone, account.prefs.recent, Number(local.get(namespace + 'detail-generation') ?? 0)])
+  const detailScope = JSON.stringify([signature, account.sessionField, account.prefs.numbering, account.lists.map(l => l.numberField)])
   type Sample = { scope: string; at: number; order: number; task: ReturnType<typeof displayEvidence> }
   const prefix = namespace + 'view-detail:'
   const permissions = namespace + 'view-field:'
@@ -66,10 +69,10 @@ export function viewEvidence(context: Context, account: Account) {
     begin() {
       return Number(local.update(namespace + 'view-order', (value) => Number(value ?? 0) + 1, retention(Date.now())))
     },
-    get(guid: string): { order: number; task: Task } | undefined {
+    get(guid: string): { at: number; order: number; task: Task } | undefined {
       const item = local.get(prefix + guid) as Sample | undefined
       if (item?.scope !== detailScope || !item.at || Date.now() - item.at >= DETAIL_TTL) return
-      return { order: item.order, task: { ...item.task, description: '', descriptionKnown: false, assignees: [] } }
+      return { at: item.at, order: item.order, task: { ...item.task, description: '', descriptionKnown: false, assignees: [] } }
     },
     remember(task: Task, order: number) {
       const at = Date.now()

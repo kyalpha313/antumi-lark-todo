@@ -25,6 +25,8 @@ export type ClaimFeedback = {
   version?: number; sequence?: number; attempt?: string; cleanup?: boolean; chooseAgent?: boolean; terminal?: boolean
 }
 export type Row = {
+  parentContext?: { guid: string; title: string; url: string | null; location: Membership }
+  ignoreRoot?: string; ignoreUndo?: string; parentIgnored?: boolean; version?: string | null
   statusReason?: string
   prepareField?: boolean
   ignoreOnly?: boolean
@@ -36,7 +38,8 @@ export type Row = {
   stage: '待核实' | '待领取' | '进行中' | '待验收' | '已完成'; verified: boolean; groupKnown: boolean; ignored: boolean; pending: boolean; startRetry?: boolean; claimFeedback?: ClaimFeedback; number: number | null
   conversation: { id: string; title: string; waiting: boolean; gone: boolean } | null
 }
-export type Board = { nextBatch?: string; profile: string; lists: Directory[]; rows: Row[]; recent: number; zone: string; writeAccess?: WriteAccess; partial?: boolean; familyRevision?: number; syncedAt?: number; scope?: string; visibility?: string; warning?: { message: string; retryAt?: number }; stale?: { message: string; retryAt?: number } }
+export type SyncInfo = { pending: boolean; error: boolean; failures: number; paused?: boolean; retryAt?: number; message?: string }
+export type Board = { dataVersion?: string; sync?: SyncInfo; nextBatch?: string; profile: string; lists: Directory[]; rows: Row[]; recent: number; zone: string; writeAccess?: WriteAccess; partial?: boolean; familyRevision?: number; syncedAt?: number; scope?: string; visibility?: string; warning?: { message: string; retryAt?: number }; stale?: { message: string; retryAt?: number } }
 export type BoardReply = Board | { profile: string; writeAccess?: WriteAccess; loadError: string }
 export type Family = { rows: Row[]; total: number; done: number; complete: boolean }
 export type AgentChoice = {
@@ -55,3 +58,6 @@ export type ClaimPreview = {
   attempt?: string; holder?: string; retryBinding?: boolean; recoveryBlocked?: boolean
 }
 export type Claimed = { conversation: string; title: string; problem: string | null; feedback?: ClaimFeedback }
+
+export type InboxDetail = { row: Row; description: string; family?: Family; summaries?: Record<string, string>; familyError?: string }
+export type IgnoreResult = { tasks: string[]; undo: string; kept: Record<string, number> } | { nextBatch: string }

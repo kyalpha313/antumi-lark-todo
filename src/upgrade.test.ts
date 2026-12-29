@@ -13,7 +13,8 @@ it.each(['HTTP 429 Too Many Requests\nRetry-After: 40', '模拟读取超时'])('
   const { account: draft } = await made.page<Settings>('settings')
   await made.page('save_settings', { draft, confirmLegacyImport: true })
   made.limits.push({ cmd: 'task tasklists tasks', remaining: 1, error: new Error('导入后读取超时') })
-  await expect(made.page('list', { refresh: true })).rejects.toThrow(/超时|429/)
+  if (error.startsWith('HTTP')) await expect(made.page('list', { refresh: true })).rejects.toThrow(/429/)
+  else expect(await made.page('list', { refresh: true })).toMatchObject({ stale: { message: expect.stringContaining('超时') }, rows: [{ guid: T }] })
   expect((await made.page<Settings>('settings')).legacy).toBeNull()
 })
 
