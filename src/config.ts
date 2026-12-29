@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { agentCatalog, chooseAgent } from './agents.js'
 import { PluginError, type PluginCallFields } from '@antumi/plugin-sdk'
 import path from 'node:path'
@@ -20,6 +20,11 @@ const LEGACY_IMPORTED = 'v4:migration:todo-flow-imported'
 const configKey = (profile: string) => ACCOUNT + encodeURIComponent(profile)
 const catalogKey = (profile: string) => `v4:catalog:${encodeURIComponent(profile)}`
 export const scope = (profile: string) => `v4:profile:${encodeURIComponent(profile)}:`
+export const visibleIds = (account: Account) => JSON.stringify(account.lists.filter(l => !l.hidden && !l.missing).map(l => l.id).sort())
+const changedRange = (account: Account) => [
+  [scope(account.profile) + 'access-epoch', randomUUID()],
+  [scope(account.profile) + 'sync-request', true]
+] as const
 export const blank = (profile: string): Account => ({ profile, sessionField: '', prefs: defaults(), lists: [], revision: 0 })
 
 export function migrate(legacy: Legacy): Account {
@@ -45,11 +50,16 @@ export function profileName(value: unknown): string {
 const storedAccount = (local: ReturnType<typeof storage>, profile: string) => local.get(configKey(profile)) as Account | undefined
 export const savedAccount = async (context: Context, profile: string): Promise<Account | undefined> => {
   const raw = storedAccount(storage(context), profile)
-  return raw && { ...raw, prefs: readPreferences(raw.prefs).prefs }
+  const revoked = storage(context).get(scope(profile) + 'revoked') as string[] | undefined
+  return raw && { ...raw, prefs: readPreferences(raw.prefs).prefs,
+    lists: revoked?.length ? raw.lists.map(list => revoked.includes(list.id) ? { ...list, missing: true } : list) : raw.lists }
 }
 
 export function writeAccess(context: Context, account: Account): WriteAccess | undefined {
-  const saved = storedAccount(storage(context), account.profile)
+  const local = storage(context)
+  const saved = storedAccount(local, account.profile)
+  const revoked = local.get(scope(account.profile) + 'revoked') as string[] | undefined
+  if (revoked?.some(id => account.lists.some(list => list.id === id && !list.missing))) return WRITE_ACCESS.settings_changed
   if (!saved && !account.revision) return account.legacySource ? WRITE_ACCESS.legacy_import_required : WRITE_ACCESS.account_not_saved
   if (!saved || saved.revision !== account.revision || saved.profileIdentity !== account.profileIdentity || account.legacySource) return WRITE_ACCESS.settings_changed
 }
@@ -235,7 +245,9 @@ export async function saveSettings(context: Context, original: Account, draft: A
       assertLegacySource(draft.legacySource, latest.account?.profile === profile ? latest.account : undefined)
     }
     await recheckIdentity()
-    local.setMany([[configKey(profile), account], [ACTIVE, profile], ...(!stored && current.legacy ? [[LEGACY_IMPORTED, profile] as const] : [])])
+    local.setMany([[configKey(profile), account], [ACTIVE, profile],
+      ...(!stored || local.get(ACTIVE) !== profile || identity !== stored.profileIdentity || visibleIds(stored) !== visibleIds(account)
+        ? changedRange(account) : []), ...(!stored && current.legacy ? [[LEGACY_IMPORTED, profile] as const] : [])])
     return account
   })
 }
@@ -286,7 +298,9 @@ export function refreshLists(context: Context, account: Account, lark: Lark, tra
       const preview = saved ? current : withPreviewCatalog(local, current, identity)
       const next = { ...preview, lists: mergeLists(preview.lists, live), revision: current.revision + (saved ? 1 : 0) }
       const provenance = { ...(current.legacySource ? { source: current.legacySource } : {}), ...(identity ? { identity } : {}) }
-      if (saved) local.set(configKey(account.profile), { ...saved, lists: next.lists, revision: next.revision })
+      if (saved) local.setMany([[configKey(account.profile), { ...saved, lists: next.lists, revision: next.revision }],
+        [scope(account.profile) + 'revoked', []],
+        ...(visibleIds(saved) !== visibleIds(next) || (local.get(scope(account.profile) + 'revoked') as string[] | undefined)?.length ? changedRange(next) : [])])
       else local.set(catalogKey(account.profile), { ...provenance, lists: next.lists })
       local.set(checkedKey, { ...provenance, at: Date.now(), revision: next.revision })
       return next

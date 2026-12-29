@@ -215,7 +215,7 @@ it('会话工具、页面与详情同一口径，领取重试不重写', async (
   expect(await m.page('list')).toMatchObject({ rows: [{ stage: '进行中', conversation: { id: 'c1' } }] })
 })
 
-it.each(['错误类型', '权限不足', '异常格式', '字段内容异常', '缺少版本'])('真正异常保留恢复入口，不能报告全部成功或领取：%s', async kind => {
+it.each(['错误类型', '权限不足', '异常格式', '字段内容异常', '缺少版本'])('单条异常保留恢复入口，清单时间照常更新，不能领取：%s', async kind => {
   const m = sparse()
   if (kind === '错误类型') m.fields.get('L1')![0]!.type = 'number'
   if (kind === '权限不足') m.limits.push({ cmd: 'task custom_fields list', remaining: 10, error: new Error('403') })
@@ -224,7 +224,7 @@ it.each(['错误类型', '权限不足', '异常格式', '字段内容异常', '
   if (kind === '缺少版本') m.fixture().get(T)!.version = undefined
   const board = await m.page<Board>('list')
   expect(board.rows[0]).toMatchObject({ stage: '待核实', verified: false })
-  expect(board.syncedAt).toBeUndefined()
+  expect(board.syncedAt).toEqual(expect.any(Number))
   await expect(m.preview()).rejects.toThrow()
   await expect(m.call('claim_todo', { task: T, confirmed: true, confirm_field: true })).rejects.toThrow()
   expect(writes(m)).toHaveLength(0)
@@ -530,7 +530,7 @@ it('忽略后仅保留同一可见范围，隐藏清单后拒绝旧快照', asyn
   expect(visibility).toBeTruthy()
   await m.page('ignore', { task: T })
   const request = { snapshot: true, retainVisibility: visibility }
-  expect(await m.page('list', request)).toBeNull()
+  expect(await m.page('list', request)).toMatchObject({ rows: [], visibility, syncedAt: expect.any(Number) })
   const updated = account()
   updated.lists[0]!.hidden = true
   updated.revision++

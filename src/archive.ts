@@ -1,4 +1,6 @@
+import { pushPageBadge } from './page-badge.js'
 import { PluginHostError, type PluginSchedules } from '@antumi/plugin-sdk'
+import { syncActive } from './sync.js'
 import { isLimit, regulatedLark, type Transport } from './rate.js'
 import { invalidateViews } from './reads.js'
 import { serial, storage } from './storage.js'
@@ -12,6 +14,9 @@ import { profileGuard, type ProfileReader } from './profiles.js'
 
 export function createSchedules(lark: Lark = runLark, transport: Transport = regulatedLark, profiles?: ProfileReader): PluginSchedules {
   return {
+    async sync(original) {
+      await syncActive(withBudget(original, 45_000), lark, transport, profiles).finally(() => pushPageBadge(original))
+    },
     async archive(original) {
       const context = withBudget(original, 46_000)
       const { host } = context
@@ -102,7 +107,8 @@ export function createSchedules(lark: Lark = runLark, transport: Transport = reg
           local.set(lastKey, Date.now())
           const errorKey = `${scope(profile)}numbering-problems`
           try {
-            const result = await work(context, account, lark, transport, check).backfill()
+            const service = work(context, account, lark, transport, check)
+            const result = await service.backfill().finally(() => service.publishChanges())
             if (result.written) invalidateViews(context, profile)
             local.set(errorKey, result.errors)
           } catch (error) {

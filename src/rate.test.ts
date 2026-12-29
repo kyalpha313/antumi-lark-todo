@@ -181,7 +181,7 @@ describe('验收回归 · 预算、并发与精简列表', () => {
     data.account.lists[0]!.hidden = true
     await made.page('save_settings', { draft: data.account })
     made.limits.push({ cmd: 'task tasklists tasks', remaining: 99, error: new Error(raw) })
-    const board = await made.page<Board>('list', active)
+    const board = await made.page<Board>('list', { ...active, refresh: true })
     expect(board).toMatchObject({ stale: {}, lists: [{ hidden: true }, {}, {}] })
     expect(board.rows.map(({ guid }) => guid)).toEqual([CHILD])
   })

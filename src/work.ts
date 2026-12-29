@@ -13,10 +13,12 @@ import { associationInventory } from './associations.js'
 import { storage } from './storage.js'
 import { BudgetError, deadlineOf } from './budget.js'
 import { readPreferences } from './preferences.js'
-import { listBatch } from './list-batch.js'
-import { latestBoardRow, listError } from './reads.js'
+import { changes, saveRows } from './board-changes.js'
+import { checkSyncError, listBatch } from './list-batch.js'
+import { ignoredSamples, latestBoardRow, listError } from './reads.js'
 import { readCatalog } from './read-catalog.js'
-import { viewEvidence } from './view-evidence.js'
+import { displayEvidence, viewEvidence, viewScope } from './view-evidence.js'
+import { ignoreTree, ignoredRows, visibleEntry, visiblePlaces, type IgnoreEntry } from './ignore.js'
 import { accessibleInView, matchesDetailVersion, mergeDetail, needsDetail, problemText, sessionEvidence, visibleLocation } from './view-projection.js'
 
 export type Link = { id: string; stage: '进行中' | '待验收' | '已完成' | '已释放'; updated: number; summary?: string; list?: string }
@@ -27,7 +29,7 @@ type Pending = {
 }
 type BindingIntent = { version?: string; id: string; at: number; field: string; attempt?: string; snapshot: string; empty?: number[]; blocked?: boolean }
 type StartRecord = { id: string; text: string; state: 'ready' | 'unknown' | 'rejected' }
-type IgnoreEntry = { undo: string; title: string; url: string | null }
+
 type TitleHistory = { observed: string; prefix: string; manual?: string; pending?: { title: string; prefix: string } }
 type ConversationState = { profile: string; managed: boolean; origin?: 'page'; theme?: string }
 export const conversationKey = (id: string) => `v4:conversation:${id}`
@@ -54,7 +56,7 @@ export function fitTitle(input: string, limit: 100 | 200): string {
   return title.trimEnd() || '飞书待办'
 }
 
-export function work(context: Context, account: Account, lark: Lark, transport: Transport = regulatedLark, check?: OperationGuard) {
+export function work(context: Context, account: Account, lark: Lark, transport: Transport = regulatedLark, check?: OperationGuard, background = false) {
   const { host } = context
   const local = storage(context)
   const { profile, lists, sessionField } = account
@@ -114,6 +116,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       creating: value.creating !== undefined && value.creating !== false, createdHere: value.createdHere === true }
   }
   const bindingIntent = (guid: string) => local.get(bindingWriteKey(guid)) as BindingIntent | string | undefined
+  const unresolvedWrite = (guid: string) => Boolean(bindingIntent(guid) || local.get(bindKey(guid)) ||
+    local.get(releaseKey(guid)) || local.get(namespace + 'move:' + guid))
   const intended = (binding: BindingIntent | string | undefined) => typeof binding === 'string' ? binding : binding?.id
 
   const link = async (guid: string) => await local.get(linkKey(profile, guid)) as Link | undefined
@@ -130,7 +134,9 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   type LastOwner = { id: string; field: string; version: string | null }
   const lastOwner = (guid: string) => local.get(lastOwnerKey(guid)) as LastOwner | undefined
   const observedPrefix = namespace + 'observed:'
+  const signature = viewScope(context, account)
   const fresh = new Map<string, Task>()
+  const dirty = new Set<string>()
   const openedAt = Date.now()
   const ownerKey = (guid: string) => namespace + 'verified-owner:' + guid
   type VerifiedOwner = { id: string | null; title?: string; version: number; field: string; at: number }
@@ -193,7 +199,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (previous?.field !== sessionField || previous.afterRelease !== afterRelease)
       local.set(key, { id, field: sessionField, guid: task.guid, ...(afterRelease ? { afterRelease } : {}) })
   }
-  const recall = (task: Task) => { fresh.set(task.guid, task); fieldStamp(task); return task }
+  const recall = (task: Task) => { dirty.add(task.guid); fresh.set(task.guid, task); fieldStamp(task); return task }
   const ancestor = (guid: string) => {
     const existing = ancestry.get(guid)
     if (existing) return existing
@@ -299,7 +305,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       (record?.id === id && record.stage === '待验收') || (!record && session?.startsWith('[待验收] ')) ? '待验收' : '进行中'
     return {
       guid: task.guid, title: task.title, url: task.url, due: dueText(task.due, prefs.zone), completedAt: task.completedAt,
-      where: positions(task), location, parent: task.parent, children: task.children, stage, verified: task.detail, groupKnown: task.groupKnown, ignored: hidden,
+      version: task.version, where: positions(task), location, parent: task.parent, children: task.children, stage, verified: task.detail, groupKnown: task.groupKnown, ignored: hidden,
       claimVersion: claimVersion(task.guid), ...(task.fieldsReported && sessionField ? { claimOwner: owner(task), claimExact: task.exact } : {}),
       number: prefs.numbering === true && location ? taskNumber(task, directory(location)?.numberField ?? '') : null, pending: Boolean(retry), startRetry: false
     }
@@ -330,6 +336,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         else unattached.add(list)
       } catch (error) {
         if (context.signal.aborted || error instanceof OperationGuardError) throw error
+        if (slice?.managed) checkSyncError(error)
         readable.set(list, false)
         fieldProblems.set(list, '无法读取清单字段，请检查飞书访问权限后重试。')
         if (isLimit(error) || error instanceof BudgetError)
@@ -363,11 +370,11 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     return { ...(prepareField ? { prepareField } : {}), session: session ?? null, sessionKnown: session !== undefined && !prior, stage }
   }
   const row = async (task: Task, hidden: boolean, lookup?: Map<string, Row['conversation']>, strict = false,
-    projection?: { observed: number; lists: Directory[]; parents?: Map<string, Task> }): Promise<Row> => {
-    fieldStamp(task)
+    projection?: { observed: number; lists: Directory[]; parents?: Map<string, Task>; preview?: boolean }): Promise<Row> => {
+    if (!background && !projection?.preview) fieldStamp(task)
     const revision = claimRevision(task.guid)
     const olderRead = revision.at > openedAt
-    if (!olderRead) noteOwner(task, task.exact)
+    if (!background && !olderRead && !projection?.preview) noteOwner(task, task.exact)
     const version = olderRead ? revision.version - 1 : claimVersion(task.guid)
     const [record, retry] = await Promise.all([link(task.guid), pending(task.guid)])
     const placement = projection ? visibleLocation(task, projection.lists, projection.parents) : undefined
@@ -375,7 +382,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const { session, sessionKnown, stage, prepareField } = displayStatus(task, record)
     const id = holder(session)
     let conversation: Row['conversation'] = null
-    if (id && lookup) conversation = lookup.get(id) ?? { id, title: sessionOf(task, sessionField)?.split('｜')[0] ?? id, waiting: false, gone: true }
+    if (id && lookup) conversation = lookup.get(id) ?? { id, title: sessionOf(task, sessionField)?.split('｜')[0] ?? id, waiting: false, gone: !background }
     else if (id) {
       try {
         const { conversation: found } = await host.call('conversations.get', { id })
@@ -400,7 +407,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   }
 
   async function rowsFor(tasks: Task[], flags: Record<string, IgnoreEntry>, strict = false,
-    projection?: { observed: number; lists: Directory[]; parents?: Map<string, Task> }): Promise<Row[]> {
+    projection?: { observed: number; lists: Directory[]; parents?: Map<string, Task>; preview?: boolean }): Promise<Row[]> {
+    if (background) return limited(tasks, task => row(task, Boolean(flags[task.guid]), new Map(), strict, projection))
     const wanted = new Set<string>()
     for (const task of tasks) {
       const id = owner(task) ?? (missingValue(task) ? holder(priorSession(task, await link(task.guid)) ?? null) : null)
@@ -432,7 +440,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   const visibleMembership = (task: Task) => locations(task).length > 0 ? true : task.membershipsKnown ? false : undefined
 
   async function showAvailableChildren(tasks: Task[], flags: Record<string, IgnoreEntry>,
-    inScope: (task: Task) => boolean | undefined = visibleMembership) {
+    inScope: (task: Task) => boolean | undefined = visibleMembership, slice?: ReturnType<typeof listBatch>) {
     const unique = new Map(tasks.map((task) => [task.guid, task]))
     const inherited = new Map<string, Task>()
     const visited = new Set<string>()
@@ -441,6 +449,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     let warning: Board['warning']
     let stopped = false
     function failed(error: unknown) {
+      if (slice?.managed) checkSyncError(error)
       incomplete = true
       if (isLimit(error) || context.signal.aborted || error instanceof BudgetError) {
         stopped = true
@@ -487,11 +496,30 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       if (stopped) return
       try {
         before()
-        const detail = await api.get(task.guid)
+        const cached = slice?.sample(task)
+        if (!cached && slice && !slice.reserve()) return
+        const detail = cached ?? await api.get(task.guid)
+        if (!cached) slice?.remember(detail)
         const verified = mergeDetail(task, detail)
         // Only the detail can settle a contradiction or confirm an empty membership.
         if ((!detail.membershipsKnown && !detail.where.length) || decision(verified, parent) === undefined) incomplete = true
         else return verified
+      } catch (error) { failed(error) }
+    }
+
+    // A singly ignored child without its own list is absent from the list
+    // endpoint. Keep its descendants discoverable under a visible ancestor.
+    for (const [id, mark] of Object.entries(flags)) {
+      if (stopped || unique.has(id) || !mark.parent || flags[mark.parent] || !visibleEntry(account, mark)) continue
+      const source = unique.get(mark.parent)
+      if (!source || !inScope(source)) continue
+      try {
+        before()
+        const child = await ancestor(id)
+        if (!child.membershipsKnown || child.parent !== source.guid || child.where.length || child.children === 0) continue
+        unique.set(id, child)
+        inherited.set(id, source)
+        parents.push(child)
       } catch (error) { failed(error) }
     }
 
@@ -513,9 +541,9 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
           return inScope(checked) ? checked : undefined
         })()
         try {
-          const children = await api.inventoryChildren(head.guid, before)
+          const children = await api.inventoryChildren(head.guid, before, slice)
           const distinct = new Map(children.map((task) => [task.guid, task]))
-          if (head.children !== null && distinct.size < head.children) incomplete = true
+          if (!slice?.managed && head.children !== null && distinct.size < head.children) incomplete = true
           const confirmed = await limited([...distinct.values()], async (child) => {
             const previous = unique.get(child.guid)
             const disputed = previous ? conflict(previous, child) : false
@@ -562,6 +590,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if ((await ignored())[guid]) fail('这条任务已忽略，请在「已忽略」里恢复')
     const observed = evidence.begin()
     const task = await api.get(guid)
+    if (task.where.length && !locations(task).length) return fail('所属任务不可见')
     const listed = latestBoardRow(context, account, guid)
     if (listed && (listed.observed ?? 0) > observed) return listed
     evidence.remember(task, observed)
@@ -570,29 +599,35 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const warning = await checkDisplayFields([selected.task], selected.order)
     if (warning) fail(warning.message)
     const result = await row(selected.task, false)
-    return { ...result, observed: selected.order }
+    return decorate({ ...result, observed: selected.order }, await ignored())
   }
 
-  async function readThrough(rows: Row[], mode: 'open' | 'done' | 'ignored', catalog: Directory[], children = false) {
+  async function readThrough(rows: Row[], mode: 'open' | 'done' | 'ignored', catalog: Directory[], children = false, localOnly = false) {
     if (mode === 'ignored') return rows
     const cutoff = recentCutoff()
     const flags = await ignored()
     const recent = new Map<string, Row>()
-    for (const item of rows) {
+    const edits = children ? changes(context, account) : {}
+    for (const original of rows) {
+      const change = edits[original.guid]
+      const item = change && change.order > (original.observed ?? 0) ? change.row : original
+      if (!item || children && item.parent !== original.parent) continue
       if (flags[item.guid]) continue
       const latest = evidence.get(item.guid)
       if (!latest || latest.order <= (item.observed ?? 0)) { recent.set(item.guid, item); continue }
       const task = latest.task
       if (children && task.parentKnown && task.parent !== item.parent) continue
+      if (!children && item.where.length && task.membershipsKnown && !task.where.length && !task.parent) continue
       if ((children || currentMode(task, mode, cutoff)) && accessibleInView(task, catalog)) {
         if (missingValue(task) && locations(task).some(at => evidence.sawField(at.list, latest.order))) checkedOverlay.add(task)
-        const result = await row(task, false, undefined, false, { observed: latest.order, lists: catalog })
+        const result = await row(task, false, localOnly ? new Map() : undefined, false, { observed: latest.order, lists: catalog })
+        if (localOnly && result.conversation) result.conversation.gone = false
         recent.set(item.guid, { ...result, ...(!task.membershipsKnown && !task.where.length ? {
           where: item.where, location: item.location, groupKnown: item.groupKnown
         } : {}) })
       }
     }
-    return [...recent.values()]
+    return [...recent.values()].map(item => decorate(item, flags))
   }
 
   const sampleApplies = (task: Task, sample: NonNullable<ReturnType<typeof evidence.get>>, observed: number, reuseVersion: boolean) =>
@@ -617,13 +652,25 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       const session = sessionOf(task, sessionField)
       if (session) {
         summaryOwners.set(task.guid, session)
-        fieldStamp(task)
+        if (!background) fieldStamp(task)
       }
     }
     const resolved = new Map(tasks.map((task) => [task.guid, task]))
     const history = new Map(tasks.map((task) => [task.guid, evidence.get(task.guid)]))
+    const edited = slice?.managed ? changes(context, account) : {}
     const pending = tasks.filter((task) => {
       const sample = history.get(task.guid)
+      if (slice?.managed) {
+        const saved = slice.sample(task)
+        const prior = !edited[task.guid] && slice.sample(task, true)
+        const reusable = saved ?? (prior && matchesDetailVersion(task, prior, sessionField) ? prior : undefined)
+        if (reusable) {
+          if (!saved) slice.remember(reusable)
+          resolved.set(task.guid, mergeDetail(task, reusable))
+          return false
+        }
+        if (sample && sampleApplies(task, sample, observed, reuseVersion)) slice.remember(sample.task)
+      }
       return !slice?.attempted.has(task.guid) && !(sample && sampleApplies(task, sample, observed, reuseVersion)) && inspect(task)
     }).sort((a, b) => (history.get(a.guid)?.order ?? 0) - (history.get(b.guid)?.order ?? 0))
     let warning: Board['warning']
@@ -639,12 +686,17 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
           if (slice && !slice.reserve()) return true
           const found = await api.get(task.guid)
           slice?.attempted.add(task.guid)
-          evidence.remember(found, observed)
+          if (slice?.managed) slice.remember(found)
+          else evidence.remember(found, observed)
           resolved.set(task.guid, mergeDetail(task, found))
           return false
         } catch (error) {
+          if (slice?.managed) checkSyncError(error)
           const stopped = isLimit(error) || context.signal.aborted || error instanceof BudgetError
-          if (!stopped) slice?.attempted.add(task.guid)
+          if (!stopped && slice) {
+            slice.attempted.add(task.guid)
+            if (slice.managed) slice.failed.push(task.guid)
+          }
           if (stopped) warning = { message: problemText(error), ...(isLimit(error) && error.retryAt ? { retryAt: error.retryAt } : {}) }
           return stopped
         }
@@ -672,39 +724,48 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       (given === null && record && record.stage !== '已释放')
   }
 
-  async function board(mode: 'open' | 'done' | 'ignored', publish: (board: Board) => Promise<void>, refresh: boolean, token?: string) {
+  async function board(mode: 'open' | 'done' | 'ignored', publish: (board: Board) => Promise<void>, refresh: boolean, token?: string, managed?: ReturnType<typeof listBatch>) {
     const flags = await ignored()
     const visible = lists.filter((list) => !list.hidden && !list.missing)
-    const slice = listBatch(context, account, mode, refresh, token, () => evidence.begin())
-    const observed = slice.observed
-    refresh = slice.refresh
     const cutoff = recentCutoff()
     const makeBoard = (rows: Row[], catalog = lists) => ({
       profile, lists: catalog, rows, recent: prefs.recent, zone: prefs.zone
     })
     if (mode === 'ignored') {
-      const rows: Row[] = Object.entries(flags).map(([guid, item]) => ({
-        guid, title: item.title || guid, due: null, completedAt: null, where: [], location: null, parent: null, children: 0,
-        url: item.url ?? null, ignored: true, verified: false, groupKnown: false, stage: '待核实', pending: false, number: null, conversation: null
-      }))
+      const samples = ignoredSamples(context, account)
+      const edits = changes(context, account)
+      const rows = ignoredRows(account, flags).map(row => {
+        const item = flags[row.guid]!
+        const latest = samples.sample(row.guid)?.task
+        if (!item.redacted && (edits[row.guid]?.order ?? 0) > samples.through && item.scope === signature) return row
+        if (!item.redacted && latest?.titleKnown && locations(latest).length)
+          return { ...row, title: latest.title, url: latest.url }
+        if (!item.redacted && !item.where) return row
+        return { ...row, title: '已忽略的任务（待核实）', url: null }
+      })
       return { board: makeBoard(rows) }
     }
 
+    const slice = managed ?? listBatch(context, account, mode, refresh, token, () => evidence.begin())
+    const observed = slice.observed
+    refresh = slice.refresh
     const ordered = (rows: Row[]) => rows.sort((a, b) => mode === 'done' ? (b.completedAt ?? 0) - (a.completedAt ?? 0) :
       (a.due ?? '9').localeCompare(b.due ?? '9') || a.title.localeCompare(b.title, 'zh-CN'))
+    let members: Row[] = []
     const render = async (items: Task[], catalog = lists) => {
-      const checked = items.map((task) => safeSummary(task, observed, !refresh))
+      const checked = items.map((task) => safeSummary(task, observed, !!managed || !refresh))
       const tasks = checked.filter((task) => currentMode(task, mode, cutoff) && !flags[task.guid] && accessibleInView(task, catalog))
       const byGuid = new Map(checked.map((task) => [task.guid, task]))
       const visibleIds = new Set(tasks.map(({ guid }) => guid))
-      const top = mode === 'open' ? tasks.filter((task) => !task.parent || !visibleIds.has(task.parent)) : tasks
-      return makeBoard(ordered(await rowsFor(top, flags, false, { observed, lists: catalog, parents: byGuid })), catalog)
+      members = ordered(await rowsFor(tasks, flags, false, { observed, lists: catalog, parents: byGuid }))
+      const top = mode === 'open' ? members.filter(task => !task.parent || !visibleIds.has(task.parent)) : members
+      return makeBoard(top, catalog)
     }
     let lastProgress = 0
     let publishing = Promise.resolve()
     const report = (snapshot: () => Task[]) => {
       const now = Date.now()
-      if (now - lastProgress < 400) return publishing
+      if (managed || now - lastProgress < 400) return publishing
       const tasks = snapshot()
       if (!tasks.length) return publishing
       lastProgress = now
@@ -716,50 +777,56 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     })
     const listed = await api.listTasks(visible.map(({ id }) => id), mode === 'done', token ? undefined : report, slice)
     if (slice.paused) {
-      for (const task of listed) if (owner(task)) fieldStamp(task)
+      if (!background) for (const task of listed) if (owner(task)) fieldStamp(task)
       return pause(listed)
     }
     const inWindow = listed.filter((task) => !flags[task.guid] &&
       (currentMode(task, mode, cutoff) || mode === 'done' && !task.completionKnown))
-    const resolved = await enrich(inWindow, observed, (task) => needsDetail(task, sessionField) || Boolean(hasConflict(task)), { reuseVersion: !refresh, slice, batch: (tasks) => report(() => tasks) })
+    const resolved = await enrich(inWindow, observed, (task) => needsDetail(task, sessionField) || Boolean(hasConflict(task)), { reuseVersion: !!managed || !refresh, slice, batch: (tasks) => report(() => tasks) })
     if (slice.paused && !resolved.warning) return pause(resolved.tasks)
     // Group catalog work follows the first visible page and preserves user mappings.
-    const catalog = resolved.warning ? { lists, problem: undefined } : await readCatalog(context, account, api, resolved.tasks, refresh, slice)
+    const catalog = resolved.warning ? { lists, problem: undefined, failed: new Set<string>() } : await readCatalog(context, account, api, resolved.tasks, refresh, slice)
     if (slice.paused && !resolved.warning && !catalog.problem) return pause(resolved.tasks)
-    slice.finish()
     let tasks = resolved.tasks
     let partial = mode === 'done' && tasks.some((task) => !task.completionKnown)
-    let warning = resolved.warning ?? catalog.problem
+    let warning = resolved.warning ?? (managed && !catalog.problem?.retryAt ? undefined : catalog.problem)
     const scopeFailure = (error: unknown) => {
+      if (managed) checkSyncError(error)
       partial = true
       const retryAt = isLimit(error) ? error.retryAt : undefined
       if (!warning || retryAt) warning = { message: problemText(error), ...(retryAt ? { retryAt } : {}) }
     }
     if (mode === 'open') {
       const present = new Set(listed.map(({ guid }) => guid))
-      const retries = local.keys(namespace + 'pending:').map((key) => key.slice((namespace + 'pending:').length))
+      const retries = [...new Set(['pending:', 'bind:', 'bind-write:', 'release:', 'move:'].flatMap(suffix =>
+        local.keys(namespace + suffix).map(key => key.slice((namespace + suffix).length))))]
         .filter((guid) => !present.has(guid) && !flags[guid])
       const ignoredParents = listed.filter(({ guid }) => flags[guid])
+      const promote = ignoredParents.some(task => task.children !== 0) || Object.entries(flags).some(([id, item]) =>
+        item.parent && !flags[item.parent] && !present.has(id) && present.has(item.parent) && visibleEntry(account, item))
       if (resolved.warning) {
-        partial = retries.length > 0 || ignoredParents.some((task) => task.children !== 0)
+        partial = retries.length > 0 || promote
       } else {
         // Accumulate successful pending lookups even if a later lookup hits the shared cooldown.
         try {
           await limited(retries, async (guid) => {
             try {
-              const task = await api.get(guid)
+              const cached = managed?.sample({ guid })
+              if (managed && !cached && !slice.reserve()) return
+              const task = cached ?? await api.get(guid)
+              if (managed && !cached) slice.remember(task)
               if (!task.completionKnown || !task.membershipsKnown) partial = true
-              if (!task.completedAt) tasks.push(task)
+              if (!task.completedAt && (!managed || task.membershipsKnown && locations(task).length > 0)) tasks.push(task)
             } catch (error) {
               scopeFailure(error)
               retainLimit(null)(error)
             }
           })
         } catch (error) { scopeFailure(error) }
-        if (ignoredParents.some((task) => task.children !== 0)) {
+        if (promote) {
           if (warning?.retryAt || context.signal.aborted || deadlineOf(context) - Date.now() < 1700) partial = true
           else try {
-            const promoted = await showAvailableChildren(tasks.concat(ignoredParents), flags)
+            const promoted = await showAvailableChildren(tasks.concat(ignoredParents), flags, visibleMembership, slice)
             tasks = promoted.tasks
             partial ||= promoted.incomplete
             warning = promoted.warning ?? warning
@@ -767,7 +834,23 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         }
       }
     }
+    if (slice.paused && !warning) return pause(tasks)
+    if (!managed) slice.finish()
     const board = await render(tasks, catalog.lists)
+    if (managed) {
+      const failed = new Set(managed.failed)
+      for (const item of members) {
+        if (item.location && catalog.failed.has(item.location.list)) {
+          item.groupKnown = false
+          item.statusReason = '分组未能核实，请检查清单权限。'
+        }
+        if (failed.has(item.guid)) {
+          if (!item.conversation && !item.completedAt) item.stage = '待核实'
+          item.verified = false
+          item.statusReason = '任务详情未能核实，请检查读取权限。'
+        }
+      }
+    }
     const families: Record<string, Family> = {}
     if (mode === 'open' && !warning) {
       const byGuid = new Map(tasks.map((task) => [task.guid, task]))
@@ -779,13 +862,18 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       for (const [parent, members] of children) {
         const head = byGuid.get(parent)
         if (!head || head.children !== members.length || members.some((task) => needsDetail(task, sessionField) || !task.parentKnown)) continue
-        const visible = members.filter((task) => accessibleInView(task, catalog.lists))
-        const rows = await rowsFor(visible.filter(({ guid }) => !flags[guid]), flags, false, { observed, lists: catalog.lists, parents: byGuid })
+        const visible = members.filter((task) => !flags[task.guid] && accessibleInView(task, catalog.lists))
+        const rows = await rowsFor(visible, flags, false, { observed, lists: catalog.lists, parents: byGuid })
         families[parent] = { rows, complete: true, total: visible.length, done: visible.filter((task) => task.completedAt).length }
       }
     }
     if (warning) warning = { ...warning, message: listError(warning.message) }
-    return { board: { ...board, ...(warning ? { warning } : {}), ...(partial ? { partial: true } : {}),
+    const samples = managed && Object.keys(flags).length ? {
+      started: managed.started,
+      tasks: Object.fromEntries(listed.filter(task => flags[task.guid] && currentMode(task, mode, cutoff))
+        .map(task => [task.guid, displayEvidence(task, account)]))
+    } : undefined
+    return { ignored: samples, members, observed, board: { ...board, ...(warning ? { warning } : {}), ...(partial ? { partial: true } : {}),
       ...(mode === 'open' && !partial && !warning ? { familyRevision: observed } : {}) }, families }
   }
 
@@ -793,12 +881,13 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     // The paginated child endpoint supplies the current membership even when older parent counts differ.
     const observed = evidence.begin()
     const [parent, flags] = await Promise.all([ancestor(guid), ignored()])
+    if (!(await inboxPlaces(parent)).length) return fail('所属任务不可见')
     fieldStamp(parent)
     const listed = await api.inventoryChildren(guid, () => context.signal.throwIfAborted())
     const unique = [...new Map(listed.map((task) => [task.guid, task])).values()]
-    const resolved = await enrich(unique.filter(({ guid }) => !flags[guid]), observed, (task) => needsDetail(task, sessionField) || Boolean(hasConflict(task)), { reuseVersion: !refresh })
+    const resolved = await enrich(unique.filter(task => !flags[task.guid] && accessibleInView(task, lists)), observed, (task) => needsDetail(task, sessionField) || Boolean(hasConflict(task)), { reuseVersion: !refresh })
     if (resolved.warning) fail(resolved.warning.message)
-    const related = resolved.tasks.filter((task) => task.parent === guid)
+    const related = resolved.tasks.filter((task) => task.parent === guid && (task.membershipsKnown || locations(task).length))
     const current = new Map(resolved.tasks.map((task) => [task.guid, task]))
     const membership = unique.map((task) => current.get(task.guid) ?? task).filter((task) => task.parent === guid)
     const catalog = await readCatalog(context, account, api, related, false)
@@ -806,37 +895,232 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     parents.set(guid, parent)
     const rows = await rowsFor(related.filter((task) => accessibleInView(task, catalog.lists)), flags, false,
       { observed, lists: catalog.lists, parents })
-    const visible = membership.filter((task) => accessibleInView(task, catalog.lists))
+    const visible = membership.filter((task) => !flags[task.guid] && accessibleInView(task, catalog.lists))
     return { observed, family: { rows, total: visible.length, done: visible.filter((task) => task.completedAt).length,
-      complete: membership.every((task) => task.completionKnown) } }
+      complete: visible.every((task) => task.completionKnown && (task.membershipsKnown || locations(task).length > 0)) } }
   }
 
-  async function ignore(guid: string, selected: string[]) {
-    const flags = await ignored()
-    const parent = await api.get(guid)
-    const children = selected.length ? await limited(selected, api.get) : []
-    if (children.some((child) => child.parent !== guid)) fail('子任务范围已经变化，请重新选择')
-    const targets = [parent, ...children].filter((task) => !flags[task.guid])
-    for (const task of targets) {
-      if (task.completedAt) fail(`「${task.title}」已完成`)
-      if (!task.completionKnown || !task.validFieldSource ||
-          (missingValue(task) ? !noAssociationHistory(task) : sessionEvidence(task, sessionField) === undefined))
-        fail('无法确定任务是否已有会话，请刷新后重试')
-      const recorded = await link(task.guid)
-      const legacyLink = !sessionField && task.fields.some(({ text_value }) => typeof text_value === 'string' && text_value.includes('｜'))
-      if (owner(task) || legacyLink || (recorded && ['进行中', '待验收'].includes(recorded.stage)) || await pending(task.guid) || local.get(bindKey(task.guid))) fail(`「${task.title}」已有会话或未完成的领取，请先处理关联`)
+  const maskedParents = new WeakMap<Record<string, IgnoreEntry>, Set<string>>()
+  function decorate(item: Row, flags: Record<string, IgnoreEntry>) {
+    const parent = item.parent && flags[item.parent]
+    // A raw count can include hidden or already ignored descendants.
+    let parents = maskedParents.get(flags)
+    if (!parents) {
+      parents = new Set(Object.values(flags).flatMap(entry => entry.parent ? [entry.parent] : []))
+      maskedParents.set(flags, parents)
     }
-    await checkCurrent()
-    const undo = randomUUID()
-    for (const task of targets) flags[task.guid] = { undo, title: task.title, url: task.url }
-    await local.set(ignoreKey, flags)
-    return { undo, tasks: targets.map((task) => task.guid) }
+    const mask = lists.some(list => list.hidden || list.missing) || parents.has(item.guid)
+    const root = parent && parent.root && flags[parent.root]
+    const location = root && visibleEntry(account, root) && visiblePlaces(account, root.where ?? [])[0]
+    const parentContext = parent && root && !root.redacted && root.scope === signature && location && parent.root && visibleEntry(account, parent) &&
+      root.parent === null && root.undo === parent.undo
+      ? { guid: parent.root, title: root.title, url: root.url, location } : undefined
+    const { parentIgnored: _, parentContext: _prior, ...base } = item
+    return { ...base, ...(parent && visibleEntry(account, parent) ? { parentIgnored: true } : {}),
+      ...(parentContext ? { parentContext } : {}),
+      ...(mask && item.children ? { children: null } : {}) }
+  }
+
+  type ReadLocation = { scope: string; at: number; places: Membership[] }
+  const locationKey = namespace + 'inbox-location:'
+  async function inboxPlaces(task: Task, live = false, preview = false) {
+    const visited = new Set([task.guid])
+    while (task.membershipsKnown && !task.where.length && task.parent && !visited.has(task.parent)) {
+      const id = task.parent
+      visited.add(id)
+      const mark = (await ignored())[id]
+      if (mark && !visibleEntry(account, mark)) return []
+      // Do not look up an unknown ancestor across a restricted list boundary.
+      const listed = latestBoardRow(context, account, id)
+      const place = listed?.location && visiblePlaces(account, [listed.location])[0]
+      if (!live && place) return [place]
+      const proof = local.get(locationKey + id) as ReadLocation | undefined
+      const known = proof?.scope === viewScope(context, account) && Date.now() - proof.at < 600_000
+        ? visiblePlaces(account, proof.places) : []
+      if (!live && known.length) return known
+      if (preview) return visiblePlaces(account, mark?.where ?? [])
+      if (lists.some(list => list.hidden || list.missing) && !mark?.where && !known.length &&
+          !place && !evidence.get(id)?.task.where.some(at => locationsFor(at))) return []
+      task = await (live ? api.get(id) : ancestor(id))
+      if (live) fresh.set(id, task)
+    }
+    return task.membershipsKnown ? locations(task) : []
+  }
+  function locationsFor(at: Membership) {
+    const list = directory(at)
+    return list && !list.hidden && !list.missing
+  }
+
+  async function inboxTask(guid: string, includeIgnored: boolean, parent?: string | null) {
+    const mark = (await ignored())[guid]
+    if (Boolean(mark) !== includeIgnored || mark && !visibleEntry(account, mark)) return fail('待办范围已变化，请重新读取')
+    const task = await ancestor(guid)
+    const places = await inboxPlaces(task, false, true)
+    if (!places.length || !includeIgnored && parent !== undefined && task.parentKnown && task.parent !== parent) return fail('所属任务不可见或已移动')
+    return { task, places }
+  }
+
+  async function inboxDetail(guid: string, includeIgnored: boolean, parent?: string | null) {
+    const signature = viewScope(context, account)
+    const observed = evidence.begin()
+    const { task, places } = await inboxTask(guid, includeIgnored, parent)
+    // Only placement evidence can cross page calls. A child can inherit a
+    // verified location without re-reading its parent or trusting page input.
+    const at = Date.now()
+    local.update(locationKey + guid, () => ({ scope: signature, at, places }),
+      { prefix: locationKey, since: at - 600_000, limit: 128 })
+    const flags = await ignored()
+    const mark = flags[guid]
+    if (mark) {
+      const item = ignoredRows(account, flags).find(item => item.guid === guid)
+      if (!item) return fail('所属任务不可见')
+      return { row: { ...item, title: task.title, url: task.url, version: task.version }, description: task.description }
+    }
+    const warning = await checkDisplayFields([task], observed)
+    if (warning) fail(warning.message)
+    const item = await row(task, false, undefined, false, { observed, lists, preview: true })
+    const current = decorate({ ...item, where: locations(task), location: item.location ?? places[0]! }, flags)
+    const result = await viewFeedback(current)
+    if (current.parent === null || latestBoardRow(context, account, guid)) {
+      saveRows(context, account, signature, { [guid]: { order: observed, row: result } })
+    }
+    return { row: result, description: task.description }
+  }
+
+  async function previewFamily(family: Family) {
+    const flags = await ignored()
+    const visible = family.rows.filter(item => !flags[item.guid] && (!item.where.length || visiblePlaces(account, item.where).length))
+    const rows = await Promise.all(visible.map(item =>
+      viewFeedback(decorate({ ...item, where: visiblePlaces(account, item.where) }, flags))))
+    return { ...family, rows, total: rows.length, done: rows.filter(item => item.completedAt).length }
+  }
+
+  async function inboxComments(guid: string, includeIgnored: boolean, parent?: string | null) {
+    await inboxTask(guid, includeIgnored, parent)
+    const comments = await api.comments(guid, () => context.signal.throwIfAborted())
+    return comments.flatMap(comment => typeof comment.content === 'string' ? [normalizeDescription(comment.content)] : [])
+  }
+
+  const summaries: Record<string, string> = {}
+  async function inboxFamily(guid: string) {
+    const observed = evidence.begin()
+    const { task: parent } = await inboxTask(guid, false)
+    const flags = await ignored()
+    const listed = await api.inventoryChildren(guid, () => context.signal.throwIfAborted())
+    const unique = new Map(listed.map(task => [task.guid, task]))
+    const items: Task[] = []
+    let complete = true
+    for (const summary of unique.values()) {
+      if (flags[summary.guid] || summary.guid === guid) continue
+      const task = safeSummary(summary, observed, true)
+      if (!task.membershipsKnown || !task.titleKnown) { complete = false; continue }
+      if (!accessibleInView(task, lists) || task.parent !== guid) continue
+      if (summary.descriptionKnown && summary.description) summaries[task.guid] = summary.description
+      items.push(task)
+      complete &&= task.completionKnown
+    }
+    const rows = await rowsFor(items, flags, false, { observed, lists, preview: true, parents: new Map([[guid, parent]]) })
+    return { observed, family: { rows: rows.map((item, index) => decorate({ ...item, where: locations(items[index]!) }, flags)),
+      total: rows.length, done: rows.filter(item => item.completedAt).length, complete } }
+  }
+
+  function localReason(guid: string) {
+    const feedback = claimFeedback(guid)
+    if (local.get(pendingKey(guid)) || bindingIntent(guid) || local.get(bindKey(guid)) || local.get(namespace + 'move:' + guid) ||
+        feedback?.kind === 'unknown' || feedback?.kind === 'conflict') return '领取待核实'
+    const record = local.get(linkKey(profile, guid)) as Link | undefined
+    if (record && record.stage !== '已释放') return record.stage
+    if (verifiedOwner(guid)?.id || feedback?.conversation) return '已关联'
+    return ''
+  }
+
+  async function ignore(guid: string, token?: string, expected?: { parent?: string | null; version?: string | null }) {
+    return ignoreTree(context, account, api, guid, {
+      async commit(flags, tasks) {
+        for (const task of tasks) {
+          fresh.set(task.guid, task)
+          dirty.add(task.guid)
+        }
+        await publishChanges([], false, { flags, check: async () => { await checkCurrent() } })
+        const order = changes(context, account)[guid]?.order
+        if (order) evidence.remember(tasks[0]!, order)
+      },
+      check: checkCurrent, places: task => inboxPlaces(task, true), claim: claimVersion, localReason,
+      protectedBy(task) {
+        if (owner(task)) return sessionOf(task, sessionField)?.startsWith('[待验收] ') ? '待验收' : '进行中'
+        if (!task.completionKnown || !task.titleKnown || task.exact && !task.validFieldSource ||
+            sessionField && task.fields.filter(field => field?.guid === sessionField).length > 1 ||
+            !sessionField && task.fields.some(f => typeof f?.text_value === 'string' && f.text_value.includes('｜')) ||
+            sessionField && (missingValue(task) ? !completeOmission(task) : sessionEvidence(task, sessionField) !== null))
+          return '待核实'
+        return localReason(task.guid) || (!noAssociationHistory(task) ? '已关联' : '')
+      }
+    }, token, expected)
   }
   async function restore(guids: string[], undo?: string) {
-    const flags = await ignored()
     await checkCurrent()
-    for (const guid of guids) if (undo === undefined || flags[guid]?.undo === undo) delete flags[guid]
-    await local.set(ignoreKey, flags)
+    const flags = await ignored()
+    const targets = [...new Set(guids)].filter(guid => flags[guid] && visibleEntry(account, flags[guid]!) && (undo === undefined || flags[guid]!.undo === undo))
+    if (!targets.length) return { restored: [], skipped: guids.length }
+    const samples = ignoredSamples(context, account)
+    const edits = changes(context, account)
+    const sync = local.get(namespace + 'sync') as { scope: string; run?: unknown } | undefined
+    const inProgress = sync?.scope === signature && !!sync.run
+    const tasks = new Map<string, Task>()
+    const parents = new Map<string, Task>()
+    const scopeCurrent = async () => {
+      await checkCurrent()
+      if (signature !== viewScope(context, account) || local.get(namespace + 'sync-paused'))
+        fail('待办范围已变化，请重新读取')
+    }
+    await scopeCurrent()
+    const restoreTask = async (guid: string) => {
+      const detail = evidence.get(guid)
+      const sample = detail && detail.order > samples.through ? detail : samples.sample(guid)
+      // An immediate undo may reuse the exact ignore check. A newer complete
+      // pass supersedes it even when that pass no longer contains the task.
+      if (!inProgress && !flags[guid]?.redacted && sample && sample.order >= (edits[guid]?.order ?? 0) &&
+          Date.now() >= sample.at && Date.now() - sample.at < 2500 && sample.task.membershipsKnown && sample.task.parentKnown &&
+          sample.task.where.length && !needsDetail(sample.task, sessionField)) return sample.task
+      return api.get(guid)
+    }
+    // Stage the entire selection first. Unknown membership or a denied read
+    // leaves the flags intact, so retry never requires a list refresh.
+    await limited(targets, async guid => {
+      try {
+        const task = await restoreTask(guid)
+        if (!task.completionKnown || !task.titleKnown || !task.membershipsKnown ||
+            task.exact && !task.validFieldSource) fail('任务状态或归属不明，请稍后重试')
+        const visited = new Set([guid])
+        let source = task
+        while (!source.where.length && source.parent) {
+          if (visited.has(source.parent)) fail('任务层级待核实，请稍后重试')
+          visited.add(source.parent)
+          source = await ancestor(source.parent)
+          if (!source.membershipsKnown) fail('上级任务归属不明，请稍后重试')
+          parents.set(source.guid, source)
+        }
+        if (locations(source).length) tasks.set(guid, task)
+        else flags[guid]!.redacted = true
+      } catch (error) {
+        flags[guid]!.redacted = true
+        throw error
+      }
+    }).catch(async (error: unknown) => {
+      await scopeCurrent()
+      local.set(ignoreKey, flags)
+      throw error
+    })
+    await scopeCurrent()
+    for (const [id, task] of parents) fresh.set(id, task)
+    for (const [id, task] of tasks) {
+      fresh.set(id, task)
+      dirty.add(id)
+      delete flags[id]
+    }
+    await publishChanges([], false, { flags, check: scopeCurrent })
+    const affected = [...new Set([...tasks.values()].flatMap(task => task.parent ? [task.parent] : []))]
+    return { restored: [...tasks.keys()], skipped: guids.length - tasks.size, ...(affected.length ? { affected } : {}) }
   }
 
   async function candidates(projects: string[] | null) {
@@ -867,7 +1151,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const sourceOf = (task: Task) => promoted.inherited.get(task.guid) ?? task
     const found = promoted.tasks.filter((task) => !task.completedAt && projectScope(sourceOf(task)))
     const tasks = await limited(found.filter((task) => !flags[task.guid]), async (task) => ({
-      ...briefly(task), where: locations(sourceOf(task)), groupKnown: sourceOf(task).groupKnown, parent: task.parent, children: task.children,
+      ...briefly(task), where: locations(sourceOf(task)), groupKnown: sourceOf(task).groupKnown, parent: task.parent,
+      children: lists.some(list => list.hidden || list.missing) && task.children ? null : task.children,
       due: dueText(task.due, prefs.zone), ...displayStatus(task, await link(task.guid))
     }))
     const uncertain = tasks.some(({ stage, groupKnown, sessionKnown, url }) => stage === '待核实' || !sessionKnown || !groupKnown || !url)
@@ -901,9 +1186,9 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       if (context.signal.aborted || error instanceof OperationGuardError) throw error
       return { tasks: [] as Task[], complete: false, total: task.children ?? 0 }
     })
-    const available = found.tasks.filter(item => !flags[item.guid])
-    const visible = available.filter(item => accessibleInView(item, lists))
-    const children = await enrich(visible, observed, item => needsDetail(item, sessionField) || Boolean(hasConflict(item)))
+    const scoped = found.tasks.filter(item => accessibleInView(item, lists) && (!flags[item.guid] || visibleEntry(account, flags[item.guid]!)))
+    const available = scoped.filter(item => !flags[item.guid])
+    const children = await enrich(available, observed, item => needsDetail(item, sessionField) || Boolean(hasConflict(item)))
     const related = children.tasks.filter(item => item.parent === guid && accessibleInView(item, lists))
     const incomplete = !found.complete || related.length !== available.length || Boolean(children.warning)
     context.signal.throwIfAborted()
@@ -922,7 +1207,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         tasks: await limited(related, async (item) => {
           const status = displayStatus(item, await link(item.guid))
           return { ...briefly(item), stage: status.stage, conversation: holder(status.session) }
-        }), ignored: found.tasks.length - available.length, complete: !incomplete, total: found.total }
+        }), ignored: scoped.length - available.length, complete: !incomplete,
+        total: lists.some(list => list.hidden || list.missing) ? related.length + scoped.length - available.length : found.total }
     }
   }
 
@@ -969,7 +1255,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (current && !move) return false
     if (current !== before) fail('编号已由其他操作更新，请核对后重试')
     await api.patch(task.guid, { custom_fields: [{ guid: field, number_value: String(number) }] })
-    if (taskNumber(await verifyWrite(() => api.get(task.guid)), field) !== number) fail('未能核实飞书编号')
+    if (taskNumber(recall(await verifyWrite(() => api.get(task.guid))), field) !== number) fail('未能核实飞书编号')
     return true
   }
 
@@ -1004,7 +1290,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     let written = 0
     const errors: { task: string; reason: string }[] = []
     for (const task of full) {
-      if (task.completedAt || flags[task.guid] || await pending(task.guid)) continue
+      if (task.completedAt || flags[task.guid] || await pending(task.guid) || unresolvedWrite(task.guid)) continue
       const list = selected.find(({ id }) => task.where[0]?.list === id)
       if (!list) continue
       try { if (await numbered(task, list, maximums.get(list.id))) written++ } catch (error) {
@@ -1045,7 +1331,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         if (rejectedWrite(error)) local.delete(key)
         throw error
       }
-      const verified = await verifyWrite(() => api.get(task.guid))
+      const verified = recall(await verifyWrite(() => api.get(task.guid)))
       local.delete(key)
       return verified
     }
@@ -1527,11 +1813,12 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   }
 
   async function viewFeedback(row: Row, stale = false): Promise<Row> {
+    if (row.ignored) return row
     const guid = row.guid
     const current = claimVersion(guid)
     const record = await link(guid)
     const retry = await pending(guid)
-    let feedback = row.ignored ? undefined : claimFeedback(guid)
+    let feedback = claimFeedback(guid)
     const proof = verifiedOwner(guid)
     const visibleOwner = !stale && row.claimVersion === current ? row.claimOwner : undefined
     const freshOwner = visibleOwner !== undefined ? visibleOwner : proof?.id
@@ -1541,6 +1828,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     let conversation = released ? null : row.conversation
     if (freshOwner && conversation?.id !== freshOwner)
       conversation = { id: freshOwner, title: proof?.title ?? freshOwner, waiting: false, gone: false }
+    if (freshOwner === null && row.claimExact && !retry && feedback?.kind === 'linked') feedback = undefined
     if (released && !retry && (feedback?.version !== current || feedback?.conversation)) feedback = undefined
     else if (freshOwner) {
       if (retry?.attempt && freshOwner !== retry.id && !(feedback?.terminal && feedback.conversation === freshOwner)) {
@@ -1553,12 +1841,15 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     }
     if (oldRow && !released && !freshOwner && record && record.stage !== '已释放' && (!conversation || conversation.id !== record.id))
       conversation = { id: record.id, title: feedback?.title ?? record.id, waiting: false, gone: false }
+    const uncertain = !row.ignored && !row.completedAt && !conversation && (retry || unresolvedWrite(guid))
     const { claimFeedback: _, titleNotice: _notice, ...base } = row
     const title = freshOwner ?? conversation?.id
     const notice = title && prefs.prefix === true ? titleNotice(title) ??
       (!titleClaims(title) && conversation && stripPrefix(conversation.title) !== conversation.title ? '尚未核实此会话的完整关联，可同步会话标题' : undefined) : undefined
     return { ...base, number: prefs.numbering === true ? row.number : null, claimVersion: current, claimOwner: freshOwner, claimExact: proof?.id === null || row.claimExact, conversation,
-      ...(!row.completedAt && (released && row.stage !== '待核实' || freshOwner && row.stage === '待领取') ? { stage: released ? '待领取' : '进行中' } : {}), pending: Boolean(retry || feedback?.startRetry),
+      ...(!row.completedAt && (released && row.stage !== '待核实' || freshOwner && row.stage === '待领取') ? { stage: released ? '待领取' : '进行中' } : {}), pending: Boolean(retry || feedback?.startRetry || uncertain),
+      ...(uncertain ? { stage: '待核实', verified: false, claimOwner: undefined, claimExact: false,
+        statusReason: '上次操作结果待核实，请先核对原操作。' } : {}),
       ...(feedback ? { claimFeedback: feedback } : {}), ...(notice ? { titleNotice: notice } : {}) }
   }
 
@@ -1755,7 +2046,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       const parent = task.parent ? await api.get(task.parent) : null
       await api.complete(guid)
       if (!recall(await verifyWrite(() => api.get(guid))).completedAt) fail('未能核实飞书任务已完成')
-      if (parent && Boolean(parent.completedAt) !== Boolean((await verifyWrite(() => api.get(parent.guid))).completedAt)) {
+      if (parent && Boolean(parent.completedAt) !== Boolean(recall(await verifyWrite(() => api.get(parent.guid))).completedAt)) {
         fail('子任务已完成，但飞书上的主任务状态也发生了变化，请在飞书核实')
       }
     }
@@ -2025,7 +2316,44 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     return String(custom_field.guid)
   }
 
-  return { api, checkCurrent, owner, link, board, detail, readThrough, childRows, candidates, read, ignore, restore, preview, claimPage, claimStatus, claimFeedback, viewFeedback, syncTaskTitle, retryStart, clearPageConflict, confirmReleased, abandonCreation, claim, transition, edit, moveTool,
+  // Use only evidence obtained by this operation. Never issue an extra list or
+  // detail request in a write finalizer, including after an ambiguous write.
+  async function publishChanges(ids: string[] = [], failed = false,
+    restore?: { flags: Record<string, IgnoreEntry>; check: () => Promise<void> }) {
+    const prior = changes(context, account)
+    const order = restore ? 0 : evidence.begin()
+    const rows: Record<string, { order: number; row: Row | null }> = {}
+    const targets = new Set([...ids, ...dirty])
+    dirty.clear()
+    for (const guid of targets) {
+      const task = fresh.get(guid)
+      const previous = prior[guid]?.row ?? (!task?.where.length ? latestBoardRow(context, account, guid) : undefined)
+      const ambiguous = Boolean(unresolvedWrite(guid) || await pending(guid) || claimFeedback(guid)?.kind === 'unknown')
+      // A local flag change is not a new observation of the underlying task.
+      if (!task && !ambiguous && !failed) continue
+      let item = previous
+      if (task && task.membershipsKnown) {
+        if (!visibleLocation(task, lists, fresh).at && (task.where.length || !task.parent || !previous?.location)) {
+          rows[guid] = { order, row: null }
+          continue
+        }
+        const next = await row(task, false, new Map(), false, { observed: order, lists, parents: fresh })
+        item = { ...next, location: next.location ?? previous?.location ?? null,
+          conversation: next.conversation && { ...next.conversation, gone: false } }
+        if (!restore && !failed && !ambiguous) evidence.remember(task, order)
+      }
+      if (!item) continue
+      if (ambiguous || failed && ids.includes(guid) && !item.conversation && !item.completedAt) {
+        item = { ...item, stage: '待核实', verified: false, claimOwner: undefined, claimExact: false,
+          pending: ambiguous, statusReason: '操作结果待核实，请先确认当前任务状态。' }
+      }
+      rows[guid] = { order, row: { ...item, observed: order } }
+    }
+    if (restore) await restore.check()
+    saveRows(context, account, signature, rows, restore)
+  }
+
+  return { api, publishChanges, checkCurrent, owner, link, board, detail, inboxDetail, inboxComments, inboxFamily, previewFamily, summaries, readThrough, childRows, candidates, read, ignore, restore, preview, claimPage, claimStatus, claimFeedback, viewFeedback, syncTaskTitle, retryStart, clearPageConflict, confirmReleased, abandonCreation, claim, transition, edit, moveTool,
     backfill, authorizeNumbers, associationIds, fieldSetup, discoverSession, syncTitle, titleNotice, writeComment, get, async confirmSession() {
       if (!sessionField) fail('请先指定「Antumi 会话」字段')
       await checkCurrent()

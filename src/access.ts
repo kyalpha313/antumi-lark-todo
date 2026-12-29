@@ -16,3 +16,9 @@ export const WRITE_ACCESS = {
 
 export type WriteAccess = typeof WRITE_ACCESS[keyof typeof WRITE_ACCESS]
 export const accessMessage = ({ message, next }: WriteAccess) => message + next
+
+export const authFailure = (error: unknown) => {
+  const message = String(error)
+  if (/(?:^|HTTP\s+|status(?:\s+code)?\s*[:=]?\s*|[：:]\s*)403\b/i.test(message)) return false
+  return /(?:^|HTTP\s+|status(?:\s+code)?\s*[:=]?\s*|[：:]\s*)401\b|\b9999166[348]\b|access[ _-]?token.*(?:invalid|expired)|(?:invalid|expired).*access[ _-]?token|unauthori[sz]ed|登录.*(?:失效|过期)|请重新登录|身份或目录已变化|登录状态不可用/i.test(message)
+}

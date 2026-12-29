@@ -249,5 +249,5 @@ export function setup(options: { profileReader?: ProfileReader; pageSize?: numbe
   }
   const preview = (args: Json = {}) => page<ClaimPreview>('preview', { task: T, ...args })
   const claim = (plan: ClaimPreview, args: Json = {}) => page<Claimed>('claim', { task: T, token: plan.token, source: plan.source, target: plan.target, confirm: true, ...args })
-  return { fixture, catalog, local, dataDir, chats, lark, calls, limits, agentList, timeline, detailFieldsOmitted, inspect, reply, advance: (ms: number) => { time += ms }, plugin, reject, page, call, preview, claim, fields, archived }
+  return { fixture, catalog, local, dataDir, chats, lark, transport, calls, limits, agentList, timeline, detailFieldsOmitted, inspect, reply, advance: (ms: number) => { time += ms }, plugin, reject, page, call, preview, claim, fields, archived }
 }

@@ -105,6 +105,7 @@ function normalize(task: Json, guid: string, detail: boolean, fallback = new Map
   const assignees = items(task.members).filter(({ role }) => role === 'assignee').map(({ id }) => idOf(id)).filter(Boolean).sort()
   const children = typeof task.subtask_count === 'number' ? task.subtask_count : NaN
   const membership = membershipEvidence(task, fallback, detail)
+  const parent = task.parent_task_guid ?? task.ancestor_guid
   return {
     guid, version: taskVersion(task.updated_at),
     validFieldSource: detail && task.guid === guid && (!Object.hasOwn(task, 'custom_fields') ||
@@ -114,7 +115,8 @@ function normalize(task: Json, guid: string, detail: boolean, fallback = new Map
     hasFields: detail || Array.isArray(task.custom_fields), fieldsReported: Array.isArray(task.custom_fields), completionKnown: completionKnown(task),
     titleKnown: typeof task.summary === 'string', title: String(task.summary ?? ('任务 ' + guid)), due: (task.due ?? null) as Json | null, completedAt: finished(task) || null,
     url: typeof task.url === 'string' ? task.url : null, urlKnown: typeof task.url === 'string' || task.url === null,
-    parent: maybeGuid(task.parent_task_guid ?? task.ancestor_guid), parentKnown: Object.hasOwn(task, 'parent_task_guid') || Object.hasOwn(task, 'ancestor_guid'),
+    parent: maybeGuid(parent), parentKnown: (Object.hasOwn(task, 'parent_task_guid') || Object.hasOwn(task, 'ancestor_guid')) &&
+      (parent == null || parent === '' || Boolean(maybeGuid(parent))),
     children: Number.isInteger(children) && children >= 0 ? children : null,
     assignees, descriptionKnown: typeof task.description === 'string' || task.description === null,
     description: normalizeDescription(String(task.description ?? '')), fields: items(task.custom_fields)
@@ -146,7 +148,7 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
       seen.add(token)
     } while (token)
   }
-  const pages = async (request: (params: Json) => Promise<Json>, before?: () => void) => {
+  const pages = async (request: (params: Json) => Promise<Json | typeof YIELD_LIST>, before?: () => void) => {
     const result: Json[] = []
     for await (const rows of pageRows(request, before)) result.push(...rows)
     return result
@@ -161,8 +163,10 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
   const listRequest = (list: string, completed: boolean) => (params: Json) =>
     lark('task', 'tasklists', 'tasks', '--params', json({ ...params, tasklist_guid: list, completed }))
   const listed = (list: string, completed: boolean, before?: () => void) => pages(listRequest(list, completed), before)
-  const groups = async (id: string) => (await pages((params) => lark('task', 'sections', 'list',
-    '--params', json({ ...params, resource_type: 'tasklist', resource_id: id })), () => undefined)).map((group) => {
+  const groups = async (id: string, batch?: ReturnType<typeof listBatch>) => (await pages((params) => {
+    const read = () => lark('task', 'sections', 'list', '--params', json({ ...params, resource_type: 'tasklist', resource_id: id }))
+    return batch ? batch.page(id, params, read, 'groups') : read()
+  }, () => undefined)).map((group) => {
     if (!idOf(group.guid) || typeof group.name !== 'string') throw new PluginError('飞书返回了缺少 ID 或名称的分组')
     return { id: String(group.guid), name: group.name as string, default: group.is_default === true }
   })
@@ -208,8 +212,10 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
     return all()
   }
   const listCatalog = (before?: () => void) => pages((params) => lark('task', 'tasklists', 'list', '--params', json(params)), before)
-  const childPages = (guid: string, before?: () => void) => pages((params) =>
-    lark('task', 'subtasks', 'list', '--params', json({ ...params, task_guid: guid })), before)
+  const childPages = (guid: string, before?: () => void, batch?: ReturnType<typeof listBatch>) => pages((params) => {
+    const read = () => lark('task', 'subtasks', 'list', '--params', json({ ...params, task_guid: guid }))
+    return batch ? batch.page(guid, params, read, 'children') : read()
+  }, before)
   const inventoryRows = (rows: Json[], parent?: string) => rows.map((raw) => {
     const guid = maybeGuid(raw.guid)
     if (!guid || (parent && raw.parent_task_guid != null && maybeGuid(raw.parent_task_guid) !== parent))
@@ -228,8 +234,16 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
     async inventoryList(list: string, completed: boolean, before: () => void) {
       return inventoryRows(await listed(list, completed, before))
     },
-    async inventoryChildren(parent: string, before: () => void) {
-      return inventoryRows(await childPages(parent, before), parent)
+    async childPage(parent: string, token?: string) {
+      const page = await lark('task', 'subtasks', 'list', '--params',
+        json({ task_guid: parent, page_size: 50, ...(token ? { page_token: token } : {}) }))
+      const next = page.has_more ? idOf(page.page_token) : ''
+      if (!Array.isArray(page.items) || typeof page.has_more !== 'boolean' || page.has_more && !next.trim())
+        throw new PluginError('子任务分页未完成，请重试')
+      return { tasks: inventoryRows(page.items, parent), next }
+    },
+    async inventoryChildren(parent: string, before: () => void, batch?: ReturnType<typeof listBatch>) {
+      return inventoryRows(await childPages(parent, before, batch), parent)
     },
     async catalog() {
       const lists = await listCatalog()
@@ -259,8 +273,8 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
       const details = new Map(await limited(missing, async ([id]) => [id, await get(id)] as const))
       return [...unique].map(([id, raw]) => details.get(id) ?? normalize({ parent_task_guid: guid, ...raw }, id, false))
     },
-    comments: (guid: string) => pages((params) => lark('api', 'GET', '/open-apis/task/v2/comments', '--params',
-      json({ ...params, resource_type: 'task', resource_id: guid }))),
+    comments: (guid: string, before?: () => void) => pages((params) => lark('api', 'GET', '/open-apis/task/v2/comments', '--params',
+      json({ ...params, resource_type: 'task', resource_id: guid })), before),
     comment: (guid: string, text: string) => lark('task', '+comment', '--task-id', guid, '--content', text),
     add: (guid: string, at: Membership) => lark('task', '+tasklist-task-add', '--tasklist-id', at.list, '--task-id', guid, ...(at.group ? ['--section-guid', at.group] : [])),
     remove: (guid: string, list: string) => lark('api', 'POST', `/open-apis/task/v2/tasks/${guid}/remove_tasklist`, '--data', json({ tasklist_guid: list })),

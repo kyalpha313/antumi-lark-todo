@@ -8,20 +8,22 @@ import { linkKey } from './work.js'
 const active = { profile: 'fixture' }
 
 describe('忽略与恢复', () => {
-  it('父项单条忽略，子项提升展示，撤销不改飞书或领取任务', async () => {
+  it('父项连同可忽略子项一起忽略，撤销不改飞书或领取任务', async () => {
     const made = setup()
     made.fixture().set(CHILD, makeTask({ where: [], parent: T }))
     const result = await made.page<{ undo: string; tasks: string[] }>('ignore', { ...active, task: T })
-    expect(result.tasks).toEqual([T])
-    expect((await made.page<Board>('list', { ...active, mode: 'ignored' })).rows).toMatchObject([{ guid: T, ignored: true }])
-    expect((await made.page<Board>('list', active)).rows).toMatchObject([{ guid: CHILD, location: home }])
+    expect(result.tasks).toEqual([T, CHILD])
+    expect((await made.page<Board>('list', { ...active, mode: 'ignored' })).rows).toMatchObject([
+      { guid: T, ignored: true, ignoreRoot: T }, { guid: CHILD, parent: T, ignoreRoot: T }
+    ])
+    expect((await made.page<Board>('list', active)).rows).toEqual([])
     await expect(made.call('read_todo', { task: T })).rejects.toThrow('已忽略')
     await made.page('restore', { ...active, tasks: result.tasks, undo: result.undo })
     expect((await made.page<Board>('list', active)).rows.map(({ guid }) => guid)).toEqual([T])
     expect(made.fixture().get(T)?.session).toBe('')
     expect(made.calls.every(({ cmd }) => !/patch|\+comment|\+complete/.test(cmd))).toBe(true)
   })
-  it('只含显式选中的当前子任务，新子项与其他 profile 不受影响', async () => {
+  it('兼容旧页面传入的重复子项，新子项与其他 profile 不受影响', async () => {
     const made = setup()
     made.fixture().set(CHILD, makeTask({ parent: T, where: [] }))
     await made.page('ignore', { ...active, task: T, children: [CHILD, CHILD] })
@@ -34,11 +36,12 @@ describe('忽略与恢复', () => {
     made.local.set('v4:active', 'fixture')
     expect((await made.page<Board>('list', { ...active, mode: 'ignored' })).rows).toHaveLength(2)
   })
-  it('选中的子项已在进行时整批拒绝，本机和飞书状态都保留', async () => {
+  it('已有会话的子项保留并独立显示，飞书状态不变', async () => {
     const made = setup()
     made.fixture().set(CHILD, makeTask({ parent: T, session: '已领取｜c1' }))
-    await expect(made.page('ignore', { ...active, task: T, children: [CHILD] })).rejects.toThrow('已有会话')
-    expect((await made.page<Board>('list', { ...active, mode: 'ignored' })).rows).toEqual([])
+    expect(await made.page('ignore', { ...active, task: T, children: [CHILD] })).toMatchObject({ tasks: [T], kept: { 进行中: 1 } })
+    expect((await made.page<Board>('list', active)).rows).toMatchObject([{ guid: CHILD, parentIgnored: true }])
+    expect((await made.page<Board>('list', { ...active, mode: 'ignored' })).rows).toMatchObject([{ guid: T }])
     expect(made.fixture().get(CHILD)?.session).toBe('已领取｜c1')
   })
 })
@@ -419,7 +422,7 @@ describe('验收回归 · 归档和领取行', () => {
     const plan = await made.preview()
     await made.claim(plan)
     made.limits.push({ cmd: 'task tasklists tasks', remaining: 5, error: new Error('request trigger frequency limit') })
-    expect(await made.page<Board>('list', active)).toMatchObject({ stale: {}, rows: [{ stage: '待领取', claimFeedback: { kind: 'linked', conversation: 'new-1' } }] })
+    expect(await made.page<Board>('list', active)).toMatchObject({ stale: {}, rows: [{ stage: '进行中', claimFeedback: { kind: 'linked', conversation: 'new-1' } }] })
     await made.claim(plan)
     expect(made.plugin.calls.filter(({ method }) => method === 'conversations.create')).toHaveLength(1)
     expect(made.calls.filter(({ cmd }) => cmd === 'task tasks patch')).toHaveLength(1)
@@ -654,7 +657,7 @@ describe('第二轮领取复验', () => {
     expect(changed.conversation?.id).toBe('c2')
     expect(rowFeedback(changed, won.feedback)).toBeUndefined()
     await made.call('release_todo', { task: T, confirmed: true }, 'c2')
-    made.limits.push({ cmd: 'task tasklists tasks', remaining: 5, error: new Error('403 权限不足') })
+    made.limits.push({ cmd: 'task tasklists tasks', remaining: 5, error: new Error('网络暂时不可用') })
     const stale = (await made.page<Board>('list', { ...active, refresh: true })).rows[0]!
     expect(stale).toMatchObject({ stage: '待领取', conversation: null })
     expect(rowFeedback(stale, won.feedback)).toBeUndefined()
