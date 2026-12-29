@@ -1,6 +1,6 @@
 {
   "id": "kyalpha313.lark-todo",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "name": "飞书待办",
   "description": "在 Antumi 浏览、领取和验收飞书待办，按账号配置项目目录与工作指引。",
   "engines": {
@@ -67,6 +67,10 @@
               },
               "description": "用户明确指定的任务 GUID 列表。逐条处理，主任务不会隐式纳入子任务。"
             },
+            "retry_binding": {
+              "type": "boolean",
+              "description": "仅当上次关联结果不明、已再次核实为空且用户明确同意在原会话重试时填写 true"
+            },
             "confirm_field": {
               "type": "boolean",
               "description": "用户已明确同意把会话标题及 ID 写进「Antumi 会话」字段时填写 true。首次关联需要"
@@ -94,6 +98,10 @@
             "confirmed": {
               "type": "boolean",
               "description": "用户已明确授权本次目标与操作时填写 true"
+            },
+            "retry_binding": {
+              "type": "boolean",
+              "description": "仅当上次关联结果不明、已再次核实为空且用户明确同意在原会话重试时填写 true"
             },
             "confirm_field": {
               "type": "boolean",

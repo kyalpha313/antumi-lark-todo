@@ -159,7 +159,7 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
     },
     async read_todo(args: Args, context: Context) {
       const account = await accountFor(context)
-      const { service, validate, assertCurrent } = reader(context, account)
+      const { service, validate, assertCurrent } = reader(withBudget(context, 49_500), account)
       const data = await service.read(guidOf(field(args, 'task'))).finally(() => validate())
       const access = assertCurrent()
       const text = show({ ...data, writeAccess: access })
@@ -174,8 +174,8 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
       }
       return show({ ...partial, description: data.description.slice(0, low) })
     },
-    claim_todo: (args: Args, context: Context) => change(args, context, (service, id, task) => service.claim(task, id, args.confirm_field === true), 'append'),
-    append_todos: (args: Args, context: Context) => change(args, context, (service, id, task) => service.claim(task, id, args.confirm_field === true), 'append'),
+    claim_todo: (args: Args, context: Context) => change(args, context, (service, id, task) => service.claim(task, id, args.confirm_field === true, args.retry_binding === true), 'append'),
+    append_todos: (args: Args, context: Context) => change(args, context, (service, id, task) => service.claim(task, id, args.confirm_field === true, args.retry_binding === true), 'append'),
     async sync_todo_title(args: Args, context: Context) {
       if (args.confirmed !== true) throw new PluginError('请先取得用户对同步会话标题的授权')
       const id = requiredId(context)

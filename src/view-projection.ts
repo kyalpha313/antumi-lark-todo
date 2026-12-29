@@ -1,4 +1,4 @@
-import type { Directory, Membership, Row } from './row.js'
+import type { Directory, Membership } from './row.js'
 import { attribute, holder, type Task } from './todos.js'
 
 export const problemText = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -15,7 +15,9 @@ export function needsDetail(task: Task, field: string): boolean {
 }
 
 export function matchesDetailVersion(summary: Task, detail: Task, field: string): boolean {
-  if (!summary.version || summary.version !== detail.version || needsDetail(detail, field) ||
+  // Reuse the exact task shape only. Permission to read the list field is checked again.
+  const omitted = detail.exact && detail.validFieldSource && !attribute(detail, field) && detail.assigneesKnown
+  if (!summary.version || summary.version !== detail.version || needsDetail(detail, omitted ? '' : field) ||
       !detail.membershipsKnown || !detail.parentKnown) return false
   const session = sessionEvidence(summary, field)
   return (session === undefined || session === sessionEvidence(detail, field)) &&
@@ -61,6 +63,3 @@ export function visibleLocation(task: Task, lists: Directory[], parents?: Map<st
 
 export const accessibleInView = (task: Task, lists: Directory[]) =>
   !task.where.length || task.where.some((at) => lists.some((list) => list.id === at.list && !list.hidden && !list.missing))
-
-export const rowStage = (task: Task, field: string, sessionStage: Row['stage']): Row['stage'] =>
-  task.completedAt ? '已完成' : !task.completionKnown || sessionEvidence(task, field) === undefined ? '待核实' : sessionStage

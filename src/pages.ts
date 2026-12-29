@@ -39,14 +39,14 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       if (active && storage(context).get('v4:active') !== account.profile)
         throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
     })
-  const locked = async <T>(params: Params, context: PluginPageContext, action: (opened: Awaited<ReturnType<typeof open>>) => Promise<T>) => {
+  const locked = async <T>(params: Params, context: PluginPageContext, action: (opened: Awaited<ReturnType<typeof open>>) => Promise<T>, localOnly = false) => {
     const { account, task } = await open(params, context)
     return serial(context, scope(account.profile), async () => {
       const check = savedGuard(context, account, true)
       await check?.()
       try {
         return await action({ account, task, service: work(context, account, lark, transport, check), check })
-      } finally { invalidateViews(context, account.profile) }
+      } finally { invalidateViews(context, account.profile, localOnly) }
     })
   }
   const edit = async (params: Params, context: PluginPageContext, loadProjects = false) => {
@@ -79,6 +79,8 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const mode: Mode = args.mode === 'ignored' ? 'ignored' : args.mode === 'done' || args.done === true ? 'done' : 'open'
       const { account, service } = await open(args, context)
       const signature = viewScope(context, account)
+      const visibility = viewScope(context, account, true)
+      if (args.retainVisibility && args.retainVisibility !== visibility) throw new PluginError(VIEW_CHANGED)
       const token = typeof args.nextBatch === 'string' && args.nextBatch ? args.nextBatch : undefined
       const refresh = args.refresh === true
       const board = args.snapshot === true ? boardSnapshot(context, account, mode) :
@@ -94,7 +96,7 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const current = await service.readThrough(board.rows, mode, board.lists)
       const rows = await Promise.all(current.map((row) => service.viewFeedback(row, Boolean(board.stale))))
       await validateRead(context, account, signature)
-      return { ...board, rows, writeAccess: writeAccess(context, account) }
+      return { ...board, visibility, rows, writeAccess: writeAccess(context, account) }
     },
     async detail(params, context) {
       const { account, service, task } = await open(values(params), context)
@@ -164,7 +166,7 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const args = values(params)
       return locked(args, context, ({ service, task }) => service.claimPage(task(), {
         token: field(args, 'token'), source: membership(args.source), target: membership(args.target), confirm: args.confirm === true,
-        confirmEmpty: args.confirmEmpty === true, skipComment: args.skipComment === true, retryBinding: args.retryBinding === true, ...(typeof args.existing === 'string' ? { existing: args.existing } : {})
+        skipComment: args.skipComment === true, retryBinding: args.retryBinding === true, ...(typeof args.existing === 'string' ? { existing: args.existing } : {})
       }))
     },
     async claim_status(params, context) {
@@ -183,6 +185,12 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       if (args.confirm !== true) throw new PluginError('请先确认补发开工消息')
       return locked(args, context, ({ service, task }) => service.retryStart(task()))
     },
+    async confirm_released(params, context) {
+      const args = values(params)
+      if (args.confirm !== true) throw new PluginError('请先核对飞书并确认关联已解除')
+      await locked(args, context, ({ service, task }) => service.confirmReleased(task(), field(args, 'holder'), field(args, 'version')))
+      return null
+    },
     async clear_claim_conflict(params, context) {
       const args = values(params)
       if (args.confirm !== true) throw new PluginError('请先确认清除本机的领取记录')
@@ -200,11 +208,11 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
     },
     async ignore(params, context) {
       const args = values(params)
-      return locked(args, context, ({ service, task }) => service.ignore(task(), taskIds(args.children)))
+      return locked(args, context, ({ service, task }) => service.ignore(task(), taskIds(args.children)), true)
     },
     async restore(params, context) {
       const args = values(params)
-      await locked(args, context, ({ service }) => service.restore(taskIds(args.tasks), typeof args.undo === 'string' ? args.undo : undefined))
+      await locked(args, context, ({ service }) => service.restore(taskIds(args.tasks), typeof args.undo === 'string' ? args.undo : undefined), true)
       return null
     },
     async open(params, context) {
@@ -256,7 +264,11 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
         try { await service.checkCurrent() } catch (error) {
           throw new PluginError('字段操作结果待核实。' + problem(error))
         }
-        if (kind === 'session') return { account: guid === account.sessionField ? account : storeAccount(context, account, { sessionField: guid }) }
+        if (kind === 'session') {
+          // Attaching an existing field changes availability even when its GUID stays the same.
+          invalidateViews(context, account.profile)
+          return { account: guid === account.sessionField ? account : storeAccount(context, account, { sessionField: guid }) }
+        }
         return { guid }
       })
     }
