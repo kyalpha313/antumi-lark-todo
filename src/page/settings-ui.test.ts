@@ -357,7 +357,7 @@ it('刷新中同档案保留已知状态，最终异常覆盖旧状态，切换�
   expect(duringRefresh(old, { ...pending, profile: 'other' }).rows[0]?.stage).toBe('待核实')
 })
 
-it.each(['未配置', '未挂载'])('40 条任务字段%s，只按清单提示一次，领取直达连接', async kind => {
+it.each(['未配置', '未挂载'])('40 条任务字段%s，只按清单提示一次，领取直达连接', { timeout: 18000 }, async kind => {
   const first = account()
   first.revision = 1
   if (kind === '未配置') first.sessionField = ''
@@ -378,6 +378,10 @@ it.each(['未配置', '未挂载'])('40 条任务字段%s，只按清单提示�
   await press(root, '确认')
   await shows(root, '已找到「Antumi 会话」字段')
   expect(made.fields.get('L1')?.some(field => field.name === 'Antumi 会话')).toBe(true)
+  await press(root, '取消')
+  await press(root, '领取')
+  await shows(root, '确认领取')
+  await shows(root, '/work/a')
   expect(made.plugin.calls.some(c => c.method === 'conversations.create')).toBe(false)
   expect(made.calls.some(c => c.cmd === 'task tasks patch')).toBe(false)
 })
@@ -414,4 +418,47 @@ it('省略值关联超时后，在任务行核实并复用原会话，不重复�
   await vi.waitFor(() => expect(made.fixture().get(T)?.session).toContain('new-1'))
   expect(made.plugin.calls.filter(c => c.method === 'conversations.create')).toHaveLength(1)
   expect(made.calls.filter(c => c.cmd === 'task tasks patch')).toHaveLength(2)
+})
+
+it.each(['忽略', '恢复'])('本地变更%s期间保留其余 39 个可操作的任务', { timeout: 15000 }, async action => {
+  const made = setup({ listing: 'complete', pageSize: 50 })
+  const tasks = [T]
+  for (let i = 1; i < 40; i++) {
+    const id = '77777777-2222-4333-8444-' + String(i).padStart(12, '0')
+    tasks.push(id)
+    made.fixture().set(id, makeTask())
+  }
+  const restore = action === '恢复'
+  if (restore) for (const task of tasks) await made.page('ignore', { task })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let changed = false
+  let waiting = false
+  const root = await mount(async (method, args) => {
+    if (method === (restore ? 'restore' : 'ignore')) changed = true
+    if (changed && method === 'list' && !args?.snapshot) { waiting = true; await gate }
+    return made.page(method, args)
+  })
+  const buttons = () => [...root.walk()].filter(n => n.tag === 'button' && n.textContent === action && !n.disabled)
+  if (restore) await press(root, '已忽略')
+  await vi.waitFor(() => expect(buttons()).toHaveLength(40), { timeout: 6000 })
+  try {
+    await press(root, action)
+    await vi.waitFor(() => expect(waiting).toBe(true))
+    expect(buttons().length).toBe(39)
+  } finally { release() }
+  await vi.waitFor(async () => expect((await getButton(root, '刷新')).disabled).toBe(false), { timeout: 6000 })
+  expect(buttons().length).toBe(39)
+})
+
+it('无字段读取权限时可本地忽略，不能领取', async () => {
+  const made = setup({ listing: 'section', task: { version: '42', field: false } })
+  made.limits.push({ cmd: 'task custom_fields list', remaining: 10, error: new Error('403') })
+  const root = await mount(made.page)
+  await shows(root, '无法读取清单字段')
+  expect([...root.walk()].some(n => n.tag === 'button' && n.textContent === '领取')).toBe(false)
+  await press(root, '忽略')
+  await shows(root, '已忽略「测试任务」')
+  await vi.waitFor(async () => expect((await getButton(root, '刷新')).disabled).toBe(false))
+  expect(made.calls.some(c => c.cmd === 'task tasks patch')).toBe(false)
 })

@@ -159,7 +159,7 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
     },
     async read_todo(args: Args, context: Context) {
       const account = await accountFor(context)
-      const { service, validate, assertCurrent } = reader(context, account)
+      const { service, validate, assertCurrent } = reader(withBudget(context, 49_500), account)
       const data = await service.read(guidOf(field(args, 'task'))).finally(() => validate())
       const access = assertCurrent()
       const text = show({ ...data, writeAccess: access })

@@ -79,6 +79,8 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const mode: Mode = args.mode === 'ignored' ? 'ignored' : args.mode === 'done' || args.done === true ? 'done' : 'open'
       const { account, service } = await open(args, context)
       const signature = viewScope(context, account)
+      const visibility = viewScope(context, account, true)
+      if (args.retainVisibility && args.retainVisibility !== visibility) throw new PluginError(VIEW_CHANGED)
       const token = typeof args.nextBatch === 'string' && args.nextBatch ? args.nextBatch : undefined
       const refresh = args.refresh === true
       const board = args.snapshot === true ? boardSnapshot(context, account, mode) :
@@ -94,7 +96,7 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const current = await service.readThrough(board.rows, mode, board.lists)
       const rows = await Promise.all(current.map((row) => service.viewFeedback(row, Boolean(board.stale))))
       await validateRead(context, account, signature)
-      return { ...board, rows, writeAccess: writeAccess(context, account) }
+      return { ...board, visibility, rows, writeAccess: writeAccess(context, account) }
     },
     async detail(params, context) {
       const { account, service, task } = await open(values(params), context)
@@ -262,7 +264,11 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
         try { await service.checkCurrent() } catch (error) {
           throw new PluginError('字段操作结果待核实。' + problem(error))
         }
-        if (kind === 'session') return { account: guid === account.sessionField ? account : storeAccount(context, account, { sessionField: guid }) }
+        if (kind === 'session') {
+          // Attaching an existing field changes availability even when its GUID stays the same.
+          invalidateViews(context, account.profile)
+          return { account: guid === account.sessionField ? account : storeAccount(context, account, { sessionField: guid }) }
+        }
         return { guid }
       })
     }

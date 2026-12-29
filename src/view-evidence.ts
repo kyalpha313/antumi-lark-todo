@@ -12,8 +12,8 @@ export function invalidateViews(context: Context, profile: string, localOnly = f
   storage(context).update(generationKey(profile), (value) => Number(value ?? 0) + 1)
 }
 
-export function viewScope(context: Context, account: Account): string {
-  const generation = Number(storage(context).get(generationKey(account.profile)) ?? 0)
+export function viewScope(context: Context, account: Account, visibilityOnly = false): string {
+  const generation = visibilityOnly ? null : Number(storage(context).get(generationKey(account.profile)) ?? 0)
   return JSON.stringify([3, account.profile, account.revision, account.legacySource, account.sessionField, account.prefs.recent, account.prefs.zone, generation, ...(account.profileIdentity ? [account.profileIdentity] : [])])
 }
 

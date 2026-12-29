@@ -177,7 +177,7 @@ function start(host: PageHost, root: HTMLElement): void {
     draw()
   }
 
-  async function refresh(retry = false): Promise<void> {
+  async function refresh(retry = false, localChange = false): Promise<void> {
     const wanted = mode
     let named = profile
     const previous = boards[wanted]
@@ -187,7 +187,8 @@ function start(host: PageHost, root: HTMLElement): void {
     }
     let mine = ++revision
     const current = () => mine === revision && mode === wanted
-    const args = () => ({ mode: wanted, profile: named })
+    const retainVisibility = localChange && previous?.profile === named ? previous?.visibility : undefined
+    const args = () => ({ mode: wanted, profile: named, ...(retainVisibility ? { retainVisibility } : {}) })
     requested = { mode: wanted, profile: named, at: Date.now() }
     loading = true
     failure = ''
@@ -195,7 +196,7 @@ function start(host: PageHost, root: HTMLElement): void {
     draw()
     let poll: ReturnType<typeof setTimeout> | undefined
     let polling = false
-    const accept = (next: BoardReply) => {
+    const accept = (next: BoardReply, snapshot = false) => {
       if (profile !== next.profile) {
         switchTo(next.profile)
         mine = revision
@@ -208,6 +209,7 @@ function start(host: PageHost, root: HTMLElement): void {
         failure = (boards[wanted] ? '显示上次成功的数据。' : '读取失败。') + next.loadError
         return
       }
+      if (retainVisibility && next.visibility === retainVisibility && (snapshot || next.nextBatch) && next.partial && !next.warning && !next.stale) return
       if (boards[wanted] && boards[wanted]?.scope !== next.scope) {
         details.clear()
         families.clear()
@@ -225,15 +227,15 @@ function start(host: PageHost, root: HTMLElement): void {
       try {
         const next = await host.call<Board | null>('list', { ...args(), snapshot: true })
         if (!polling || !current()) return
-        if (next) accept(next)
+        if (next) accept(next, true)
       } catch { /* The primary request reports the error. */ }
       if (polling && current()) poll = setTimeout(() => void progress(), 600)
     }
     try {
       const snapshot = await host.call<Board | null>('list', { ...args(), snapshot: true })
       if (!current()) return
-      if (snapshot) accept(snapshot)
-      else if (previous) {
+      if (snapshot) accept(snapshot, true)
+      else if (previous && !retainVisibility) {
         delete boards[wanted]
         details.clear()
         families.clear()
@@ -378,8 +380,8 @@ function start(host: PageHost, root: HTMLElement): void {
     for (const key of modeKeys) {
       const board = boards[key]
       if (!board) continue
-      if ((key === 'ignored') === ignored) delete boards[key]
-      else boards[key] = { ...board, rows: board.rows.filter(row => !tasks.includes(row.guid)) }
+      if (key !== mode) delete boards[key]
+      else if ((key === 'ignored') !== ignored) boards[key] = { ...board, rows: board.rows.filter(row => !tasks.includes(row.guid)) }
     }
     for (const task of tasks) details.delete(task)
     families.clear()
@@ -391,7 +393,7 @@ function start(host: PageHost, root: HTMLElement): void {
   async function restore(tasks: string[], named: string | undefined, undo?: string) {
     try {
       await host.call('restore', { tasks, profile: named, undo })
-      if (named === profile) { updateLocalRows(tasks, false); say('已恢复'); await refresh() }
+      if (named === profile) { updateLocalRows(tasks, false); say('已恢复'); await refresh(false, true) }
     } catch (error) { if (named === profile) say(errorText('恢复失败', error)) }
   }
 
@@ -406,7 +408,7 @@ function start(host: PageHost, root: HTMLElement): void {
         updateLocalRows(result.tasks, true)
         say(result.tasks.length > 1 ? `已忽略 ${result.tasks.length} 条待办` : `已忽略「${row.title}」`,
           button('撤销', () => void restore(result.tasks, named, result.undo)))
-        await refresh()
+        await refresh(false, true)
       }
     } catch (error) { if (named === profile) say(errorText('忽略失败', error)) }
     finally { if (named === profile) { busy.delete(row.guid); draw() } }
@@ -431,7 +433,7 @@ function start(host: PageHost, root: HTMLElement): void {
           else picked.delete(child.guid)
           confirm.disabled = picked.size === 0
         })
-        option.disabled = child.stage !== '待领取' || child.pending
+        option.disabled = (!child.ignoreOnly && child.stage !== '待领取') || child.pending
         popup.body.append(label(`${child.title}${option.disabled ? ` · ${child.stage}` : ''}`, option))
       }
       if (!popup.body.childElementCount) popup.status.textContent = '当前没有可忽略的子任务'
@@ -729,8 +731,8 @@ function start(host: PageHost, root: HTMLElement): void {
         add('核实领取', () => void inspectClaim(row))
       else if (outcome.kind === 'failed') add(row.pending ? '继续原领取' : '重试领取', () => void claim(row))
     } else if (row.ignored) actions.append(button('恢复', () => void restore([row.guid], profile)))
-    else if (row.pending || row.stage === '待领取' && row.groupKnown && !stale) {
-      if (!row.conversation || row.pending) actions.append(button(row.pending ? '重试领取' : '领取', () => void claim(row)))
+    else if (row.pending || !stale && (row.ignoreOnly || row.stage === '待领取' && row.groupKnown)) {
+      if (row.pending || !row.ignoreOnly && !row.conversation) actions.append(button(row.pending ? '重试领取' : '领取', () => void claim(row)))
       if (row.pending && row.conversation && !row.conversation.gone) actions.append(button('打开会话', () => void openChat(row)))
       if (!row.pending) {
         const skip = button('忽略', () => void ignore(row), 'bare')
@@ -1142,6 +1144,10 @@ function start(host: PageHost, root: HTMLElement): void {
       try {
         const result = await host.call<T>(method, { ...args, profile: named, revision: expected, ...(identity ? { profileIdentity: identity } : {}) })
         if (popup.node.open && acceptsFieldResult(current, expected, draft)) apply(result)
+        if (kind === 'session' && named === profile && (method === 'setup_field' || (result as Account).sessionField)) {
+          switchTo(named, true)
+          void refresh(true)
+        }
       } catch (error) {
         if (popup.node.open && acceptsFieldResult(current, expected, draft)) {
           reloadRequired = reason(error).includes(WRITE_ACCESS.settings_changed.message)

@@ -27,6 +27,7 @@ export type ClaimFeedback = {
 export type Row = {
   statusReason?: string
   prepareField?: boolean
+  ignoreOnly?: boolean
   release?: { holder: string; version: string }
   guid: string; title: string; url: string | null; due: string | null; completedAt: number | null
   where: Membership[]; location: Membership | null; parent: string | null; children: number | null
@@ -35,7 +36,7 @@ export type Row = {
   stage: '待核实' | '待领取' | '进行中' | '待验收' | '已完成'; verified: boolean; groupKnown: boolean; ignored: boolean; pending: boolean; startRetry?: boolean; claimFeedback?: ClaimFeedback; number: number | null
   conversation: { id: string; title: string; waiting: boolean; gone: boolean } | null
 }
-export type Board = { nextBatch?: string; profile: string; lists: Directory[]; rows: Row[]; recent: number; zone: string; writeAccess?: WriteAccess; partial?: boolean; familyRevision?: number; syncedAt?: number; scope?: string; warning?: { message: string; retryAt?: number }; stale?: { message: string; retryAt?: number } }
+export type Board = { nextBatch?: string; profile: string; lists: Directory[]; rows: Row[]; recent: number; zone: string; writeAccess?: WriteAccess; partial?: boolean; familyRevision?: number; syncedAt?: number; scope?: string; visibility?: string; warning?: { message: string; retryAt?: number }; stale?: { message: string; retryAt?: number } }
 export type BoardReply = Board | { profile: string; writeAccess?: WriteAccess; loadError: string }
 export type Family = { rows: Row[]; total: number; done: number; complete: boolean }
 export type AgentChoice = {

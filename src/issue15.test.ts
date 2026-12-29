@@ -459,3 +459,117 @@ it.each(['换版本', '撤权限', '抢先领取'])('省略值的写入超时恢
   expect(writes(m)).toHaveLength(1)
   expect(m.plugin.calls.filter(c => c.method === 'conversations.create')).toHaveLength(1)
 })
+
+it('超时编辑后重新累计同版本的核实次数，原预览失效', async () => {
+  const m = sparse()
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('关联超时') })
+  await expect(m.claim(await m.preview())).rejects.toThrow()
+  const verify = { task: T, verify: true }
+  await m.page('claim_status', verify)
+  await m.page('claim_status', verify)
+  const old = await m.preview()
+  m.fixture().get(T)!.version = '102'
+  await expect(m.claim(old, { retryBinding: true })).rejects.toThrow()
+  expect(await m.page('claim_status', verify)).not.toMatchObject({ resume: true })
+  m.fixture().get(T)!.version = '103'
+  expect(await m.page('claim_status', verify)).not.toMatchObject({ resume: true })
+  expect(await m.page('claim_status', verify)).toMatchObject({ resume: true })
+  const plan = await m.preview()
+  expect(writes(m)).toHaveLength(1)
+  await m.claim(plan, { retryBinding: true })
+  expect(m.plugin.calls.filter(c => c.method === 'conversations.create')).toHaveLength(1)
+  expect(writes(m)).toHaveLength(2)
+})
+
+it('创建超时编辑后仍能核对并放弃空记录', async () => {
+  const m = sparse()
+  m.reject.createNotSent = true
+  await expect(m.claim(await m.preview())).rejects.toThrow()
+  m.fixture().get(T)!.version = '102'
+  const plan = await m.preview()
+  await m.page('abandon_claim_creation', { task: T, attempt: plan.attempt, confirm: true })
+  expect(writes(m)).toHaveLength(0)
+})
+
+it.each(['隐藏', '失效', '拒绝访问'])('其他清单%s时仍可在可读清单领取，不更改其他归属', async kind => {
+  const first = account()
+  if (kind === '隐藏') first.lists[0]!.hidden = true
+  if (kind === '失效') first.lists[0]!.missing = true
+  const m = setup({ first, listing: 'section', task: { version: '101', where: [home, second], field: false } })
+  if (kind === '拒绝访问') m.limits.push({ cmd: 'task custom_fields list', remaining: 1, error: new Error('403') })
+  expect(await m.page('detail', { task: T })).toMatchObject({ stage: '待领取' })
+  if (kind === '拒绝访问') m.limits.push({ cmd: 'task custom_fields list', remaining: 1, error: new Error('403') })
+  const plan = await m.preview({ source: second, target: second })
+  if (kind !== '拒绝访问') expect(plan.original).toEqual([second])
+  m.fixture().get(T)!.field = true
+  m.inspect.detail = task => { if (!task.custom_fields[0]?.text_value) delete task.custom_fields; return task }
+  if (kind === '拒绝访问') {
+    m.reply.after = async args => {
+      if (args[1] === 'custom_fields' && args.some(arg => arg.includes('L1'))) throw new Error('403')
+    }
+  }
+  await m.claim(plan)
+  expect(m.fixture().get(T)?.where).toEqual([home, second])
+  expect(writes(m)).toHaveLength(1)
+})
+
+it('部分子项补读接近预算时保留正文和已核实状态，标明结果不完整', async () => {
+  const m = setup({ listing: 'section', pageSize: 50 })
+  for (let i = 0; i < 12; i++) m.fixture().set('77777777-2222-4333-8444-' + String(i).padStart(12, '0'),
+    makeTask({ parent: T, version: '102', session: '已有｜c1' }))
+  let n = 0
+  m.inspect.beforeGet = guid => { if (guid !== T && ++n === 3) m.advance(55_000) }
+  const data = await m.call('read_todo', { task: T })
+  expect(data).toMatchObject({ description: '第一行\n第二行', stage: '待领取', family: { complete: false, total: 12, warning: expect.any(String) } })
+  expect(data.family.tasks).toContainEqual(expect.objectContaining({ conversation: 'c1', stage: '进行中' }))
+})
+
+it('忽略后仅保留同一可见范围，隐藏清单后拒绝旧快照', async () => {
+  const m = sparse()
+  const { visibility } = await m.page<Board>('list')
+  expect(visibility).toBeTruthy()
+  await m.page('ignore', { task: T })
+  const request = { snapshot: true, retainVisibility: visibility }
+  expect(await m.page('list', request)).toBeNull()
+  const updated = account()
+  updated.lists[0]!.hidden = true
+  updated.revision++
+  m.local.set('v4:account:fixture', updated)
+  await expect(m.page('list', request)).rejects.toThrow('范围已变化')
+})
+
+it('工具续领遇到编辑后的新版本，必须重新核实并确认', async () => {
+  const m = sparse()
+  const args = { task: T, confirmed: true, confirm_field: true }
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('关联超时') })
+  await expect(m.call('claim_todo', args)).rejects.toThrow()
+  await expect(m.call('claim_todo', args)).rejects.toThrow('retry_binding')
+  m.fixture().get(T)!.version = '103'
+  await expect(m.call('claim_todo', { ...args, retry_binding: true })).rejects.toThrow('retry_binding')
+  expect(writes(m)).toHaveLength(1)
+  await m.call('claim_todo', { ...args, retry_binding: true })
+  expect(writes(m)).toHaveLength(2)
+})
+
+it.each(['负责人', '清单', '版本回退'])('关联超时后更换%s，不得重用核实记录', async kind => {
+  const m = sparse()
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, error: new Error('关联超时') })
+  await expect(m.claim(await m.preview())).rejects.toThrow()
+  const task = m.fixture().get(T)!
+  task.version = kind === '版本回退' ? '100' : '102'
+  if (kind === '负责人') task.assignees = ['other']
+  if (kind === '清单') task.where = [second]
+  for (let i = 0; i < 2; i++) expect(await m.page('claim_status', { task: T, verify: true })).not.toMatchObject({ resume: true })
+  await expect(m.preview()).rejects.toThrow()
+  expect(writes(m)).toHaveLength(1)
+})
+
+it.each(['明确无人', '未返回'])('负责人%s时区分已知空数组和缺失数据', async kind => {
+  const m = sparse()
+  m.fixture().get(T)!.assignees = []
+  if (kind === '未返回') m.inspect.detail = raw => { delete raw.members; delete raw.custom_fields; return raw }
+  const detail = await m.page<Row>('detail', { task: T })
+  expect(detail.stage).toBe(kind === '明确无人' ? '待领取' : '待核实')
+  if (kind === '未返回') await expect(m.preview()).rejects.toThrow()
+  expect(writes(m)).toHaveLength(0)
+})
