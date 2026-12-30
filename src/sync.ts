@@ -150,6 +150,7 @@ export async function syncActive(context: Context, lark: Lark, transport: Transp
           }
           const at = Date.now()
           saveSnapshot(context, account, mode, { ...board, syncedAt: at }, slice.observed, result.members, result.families, state.scope, result.ignored)
+          service.observeProgress(result.members ?? board.rows)
           slice.finish()
           state.failures = 0
           delete state.message

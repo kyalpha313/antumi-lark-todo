@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { reason, taskCommand } from './lark.js'
 import type { Board } from './row.js'
 import { account, CHILD, FIELD, home, makeTask, MOVED_NUMBER, NUMBER, OTHER, second, setup, T, third } from './test-setup.js'
+import { scope } from './config.js'
 import { linkKey } from './work.js'
 
 const selected = { task: T, confirmed: true }
@@ -410,7 +411,7 @@ it('追加会重查上一条关联，终态与主动同步能发现未读外部�
   expect(await made.call('sync_todo_title', { confirmed: true }, id)).toMatchObject({ titleProblem: null })
 })
 
-it('不能核实已有会话完整范围时去掉过期进度并报告可同步', async () => {
+it('不能核实已有会话完整范围时显示待同步，避免保留过期进度', async () => {
   const first = account()
   first.prefs.prefix = true
   const made = setup({ first, listing: 'complete' })
@@ -419,7 +420,7 @@ it('不能核实已有会话完整范围时去掉过期进度并报告可同步'
   await made.call('submit_todo', { ...selected, summary: '已验收' })
   made.catalog.set('fixture', [])
   expect(await made.call('finish_todo', selected)).toMatchObject({ titleProblem: expect.stringContaining('关联范围待核实') })
-  expect(made.chats.get('c1')?.title).toBe('测试任务')
+  expect(made.chats.get('c1')?.title).toBe('[待同步] 测试任务')
 })
 
 
@@ -567,14 +568,18 @@ it.each([1, 2, 3, 4, 5])('六项关联中的第 %i 个旧成员转出后，追�
   }
 })
 
-it('标题同步确认同一转出后不再提示，失败保留重试，转回和完成状态变化再次提示', async () => {
+it('标题同步确认同一转出后清理记录，失败保留重试，转回和完成状态变化再次入队', async () => {
   const first = account(); first.prefs.prefix = true
   const made = setup({ first, listing: 'complete' })
   const id = (await made.claim(await made.preview())).conversation
   made.fixture().set(CHILD, makeTask({ title: '追加任务' }))
   await made.call('claim_todo', { task: CHILD, confirmed: true }, id)
   made.chats.get(id)!.title = '手改的主题（#42）'
-  const notice = async (refresh = true) => (await made.page<Board>('list', { refresh })).rows.find(({ guid }) => guid === T)?.titleNotice
+  const notice = async (refresh = true) => {
+    const board = await made.page<Board>('list', { refresh })
+    expect(board.rows.find(({ guid }) => guid === T)!.titleNotice).toBeUndefined()
+    return made.local.get(scope('fixture') + 'title-notice:' + id)
+  }
   const sync = () => made.page<{ problem: string | null }>('sync_title', { task: T, conversation: id, confirm: true })
   const child = made.fixture().get(CHILD)!
   child.session = '外部｜c2'

@@ -900,16 +900,8 @@ function start(host: PageHost, root: HTMLElement): void {
         present(popup)
       }))
     }
-    const titleOwner = row.claimOwner ?? row.conversation?.id
-    if (!writeAccess && !row.completedAt && !row.ignored && row.titleNotice && titleOwner && actions.childElementCount < 2) {
+    if (!writeAccess && !row.ignored && row.titleNotice && (row.claimOwner ?? row.conversation?.id))
       main.append(element('div', 'sub', row.titleNotice))
-      actions.append(button('同步标题', () => {
-        const named = profile
-        void host.call<{ problem: string | null }>('sync_title', { profile: named, task: row.guid, conversation: titleOwner, confirm: true })
-          .then(({ problem }) => { if (profile === named) { say(problem ?? '已同步会话标题'); void refresh(false, true) } },
-            (error: unknown) => { if (profile === named) say(reason(error)) })
-      }))
-    }
     const failure = ignoreErrors.get(row.guid)
     if (failure) main.append(element('div', 'sub', failure))
     if (locked && !row.ignored && (rootRow.guid === row.guid || row.parentIgnored)) main.append(element('div', 'sub', '正在核对子任务…'))
@@ -935,7 +927,7 @@ function start(host: PageHost, root: HTMLElement): void {
     else if (row.location) {
       const list = catalog.find(item => item.id === row.location?.list && !item.hidden && !item.missing)
       const group = list?.groups.find(item => item.id === row.location?.group && !item.missing)
-      if (!row.groupKnown) meta.append(element('span', '', '分组待核实'))
+      if (!row.groupKnown) meta.append(element('span', '', '分组待同步'))
       else if (group && !group.default && (row.guid === rootRow.guid || row.location.group !== rootRow.location?.group))
         meta.append(element('span', '', group.name))
     }
@@ -981,7 +973,7 @@ function start(host: PageHost, root: HTMLElement): void {
       expander.setAttribute('aria-expanded', String(isOpen))
       meta.append(expander)
     }
-    main.append(meta, heading, notes)
+    main.append(heading, meta, notes)
     item.append(main, actions)
     for (const node of Array.from(item.querySelectorAll('button'))) node.dataset.focus ??= row.guid + ':' + node.textContent
     wrapper.append(item)
@@ -1066,7 +1058,7 @@ function start(host: PageHost, root: HTMLElement): void {
       parts.push(banner)
     }
     if ((loading || board?.partial) && !board?.sync?.paused) {
-      const first = element('p', 'sub', loading ? '正在读取本机待办…' : syncing ? '正在首次同步，任务总数待核实' : '还没有完整的同步记录，任务总数待核实。')
+      const first = element('p', 'sub', loading ? '正在读取本机待办…' : syncing ? '正在首次同步，任务总数待同步' : '还没有完整的同步记录，任务总数待同步。')
       if (!loading && !manual && !seconds) first.append(button('立即刷新', () => void refresh(true), 'bare'))
       first.setAttribute('role', 'status')
       parts.push(first)

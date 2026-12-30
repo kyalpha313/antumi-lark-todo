@@ -273,7 +273,7 @@ it('范围未核实的空快照不显示没有待办', async () => {
   const made = setup({ listing: 'complete' })
   const board = await made.page<Board>('list')
   const root = await mount(async () => ({ ...board, rows: [], partial: true }))
-  await shows(root, '任务总数待核实')
+  await shows(root, '任务总数待同步')
   expect(root.textContent).not.toContain('没有未完成的待办')
 })
 
@@ -1028,4 +1028,44 @@ it('子项单独忽略后撤销，已展开的树原位恢复，不重拉列表'
   await shows(root, '已恢复')
   await shows(list, '单独操作的子项')
   expect(m.calls.slice(start).filter(c => c.cmd === 'task tasklists tasks')).toHaveLength(0)
+})
+
+it('收件箱标题在前，待同步在第二行，不把未知当成待领取', async () => {
+  const made = setup({ listing: 'complete' })
+  const board = await made.page<Board>('list')
+  const root = await mount(async () => ({ ...board, rows: board.rows.map(r => ({ ...r, stage: '待核实', verified: false })) }))
+  await shows(root, '测试任务')
+  const main = await find(root, n => n.className === 'main' && n.textContent.includes('测试任务'))
+  expect(main.children.slice(0, 2).map(n => n.className)).toEqual(['heading', 'meta'])
+  expect(main.children[1]!.textContent).toContain('待同步')
+  expect([...root.walk()].some(n => n.tag === 'button' && n.textContent === '领取')).toBe(false)
+})
+
+it.each(['open', 'done'])('临时改名失败不在列表或预览提供同步按钮或错误提示（%s）', async mode => {
+  const first = account()
+  first.prefs.prefix = true
+  const made = setup({ first, listing: 'complete', task: { session: '已关联｜c1', completedAt: mode === 'done' ? Date.now() - 5000 : null } })
+  await made.plugin.schedule('sync')
+  made.local.set('v4:profile:fixture:title-notice:c1', '飞书操作失败：Failed to list tasklist')
+  const root = await mount((method, args) => made.page(method, args), { mode })
+  const list = await area(root, 'inbox-list')
+  await shows(list, '打开会话')
+  expect(root.textContent).not.toMatch(/同步标题|Failed to list tasklist/)
+  await press(list, '测试任务')
+  await shows(await area(root, 'reader-side'), '打开会话')
+  expect(root.textContent).not.toMatch(/同步标题|Failed to list tasklist/)
+})
+
+it('手改冲突只提示如何调整，不弹窗、不提供同步按钮', async () => {
+  const first = account()
+  first.prefs.prefix = true
+  const made = setup({ first, listing: 'complete' })
+  await made.call('claim_todo', { task: T, confirmed: true, confirm_field: true })
+  made.chats.get('c1')!.title = '[已完成] 手改'
+  await made.call('sync_todo_title', { confirmed: true })
+  await made.plugin.schedule('sync')
+  const root = await mount((method, args) => made.page(method, args))
+  await shows(root, '打开会话')
+  expect(root.textContent.match(/请去掉/g)).toHaveLength(1)
+  expect(root.textContent).not.toContain('同步标题')
 })
