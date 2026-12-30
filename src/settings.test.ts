@@ -15,7 +15,8 @@ async function replacedCatalog() {
     { guid: 'shared', name: '身份 A 的同 ID 清单', groups: [{ guid: 'group', name: '身份 A 的分组' }] }
   ])
   const a = { profile: 'fixture', profileIdentity: 'subject-A' }
-  const draftA = await made.page<Account>('refresh_lists', a)
+  await made.page('refresh_lists', a)
+  const draftA = await made.page<Account>('refresh_lists', { ...a, groupOf: 'shared' })
   expect(draftA.lists.map(({ id }) => id)).toEqual(['LA', 'shared'])
   // Simulate stored preview metadata and separate, unsaved edits in window A.
   const key = 'v4:catalog:fixture'
@@ -64,7 +65,9 @@ it.each([0, 3000])('同名身份更换后刷新不会命中旧缓存或继承同
     clock.mockReturnValue(start + elapsed)
     const catalogReads = () => made.calls.filter(({ cmd }) => cmd === 'task tasklists list').length
     const previousReads = catalogReads()
-    const refreshed = await made.page<Account>('refresh_lists', b)
+    const fresh = await made.page<Account>('refresh_lists', b)
+    expect(fresh.lists[1]!.groups).toEqual([])
+    const refreshed = await made.page<Account>('refresh_lists', { ...b, groupOf: 'shared' })
     expect(catalogReads()).toBeGreaterThan(previousReads)
     expect(refreshed.lists).toMatchObject([
       { id: 'LB', path: null, numberField: '' },

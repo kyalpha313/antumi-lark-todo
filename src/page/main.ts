@@ -1103,7 +1103,7 @@ function start(host: PageHost, root: HTMLElement): void {
     })
     const retryAt = board?.sync?.retryAt ?? board?.stale?.retryAt ?? board?.warning?.retryAt ?? 0
     const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000))
-    const syncing = manual || !!board?.sync?.pending && !board.sync.message
+    const syncing = manual
     const time = board?.syncedAt && new Date(board.syncedAt)
     const title = '刷新全部清单' + (time ? ' · 上次清单同步 ' + time.toLocaleString() : '')
     stamp.textContent = seconds ? seconds + ' 秒后可刷新' : syncing ? '正在同步…' :
@@ -1131,7 +1131,7 @@ function start(host: PageHost, root: HTMLElement): void {
       parts.push(banner)
     }
     if ((loading || board?.partial) && !board?.sync?.paused) {
-      const first = element('p', 'sub', loading ? '正在读取本机待办…' : syncing ? '正在首次同步，任务总数待同步' : '还没有完整的同步记录，任务总数待同步。')
+      const first = element('p', 'sub', loading ? '正在读取本机待办…' : board?.sync?.pending ? '正在首次同步，任务总数待同步' : '还没有完整的同步记录，任务总数待同步。')
       if (!loading && !manual && !seconds) first.append(button('立即刷新', () => void refresh(true), 'bare'))
       first.setAttribute('role', 'status')
       parts.push(first)
@@ -1365,22 +1365,30 @@ function start(host: PageHost, root: HTMLElement): void {
       } catch (error) { if (mine === generation) popup.status.textContent = errorText('读取失败', error) }
       finally { if (mine === generation) { selecting = false; if (popup.node.open) render() } }
     }
-    async function refreshDirectories() {
+    async function refreshDirectories(groupOf?: string, poll = false) {
       if (!draft?.profile || refreshing.has(draft.profile) || fieldActions.has(draft.profile) || saving || reloadRequired || selectionProblem(draft)) return
       const currentDraft = draft
       const fromRevision = currentDraft.revision
       const named = currentDraft.profile
       refreshing.add(named)
-      popup.status.textContent = '正在刷新清单与项目…'
+      if (!poll && !groupOf) popup.status.textContent = '正在刷新清单与项目…'
       render()
       try {
         const [result, projects] = await Promise.all([
-          host.call<Account>('refresh_lists', { profile: named, revision: currentDraft.revision, legacySource: currentDraft.legacySource ?? null,
+          host.call<Account & { discovering?: boolean }>('refresh_lists', { profile: named, groupOf, poll, revision: currentDraft.revision, legacySource: currentDraft.legacySource ?? null,
             ...(selectedIdentity(currentDraft) ? { profileIdentity: selectedIdentity(currentDraft) } : {}) }),
-          host.call<Settings>('settings', { profile: named }).then(({ projects }) => projects, () => null)
+          poll || groupOf ? data?.projects : host.call<Settings>('settings', { profile: named }).then(({ projects }) => projects, () => null)
         ])
         if (!popup.node.open) return
         if (projects && data) data.projects = projects
+        if (result.discovering) {
+          if (draft?.profile === named) popup.status.textContent = '正在后台更新，当前清单仍可使用。'
+          setTimeout(() => {
+            if (popup.node.open && draft === currentDraft) void refreshDirectories(groupOf, true)
+          }, 15000)
+          return
+        }
+        delete result.discovering
         const current = drafts.get(named)
         if (acceptsFieldResult(currentDraft, fromRevision, current)) {
           if (currentDraft.legacySource !== result.legacySource) throw new Error(LEGACY_SOURCE_CHANGED)
@@ -1391,7 +1399,7 @@ function start(host: PageHost, root: HTMLElement): void {
             switchTo(named, true)
             void refresh()
           }
-          if (draft?.profile === named) { draft = merged; popup.status.textContent = projects ? '已刷新清单与项目' : '已刷新清单，项目目录未能刷新' }
+          if (draft?.profile === named) { draft = merged; popup.status.textContent = groupOf ? '' : projects ? '已刷新清单与项目' : '已刷新清单，项目目录未能刷新' }
         }
       } catch (error) {
         if (draft?.profile === named) {
@@ -1609,7 +1617,10 @@ function start(host: PageHost, root: HTMLElement): void {
         const expand = button(list.name + (list.missing ? ' · 待核实' : ''), () => {
           details.hidden = !details.hidden
           if (details.hidden) expandedLists.delete(key)
-          else expandedLists.add(key)
+          else {
+            expandedLists.add(key)
+            if (!list.missing) void refreshDirectories(list.id)
+          }
           expand.setAttribute('aria-expanded', String(!details.hidden))
         }, 'list-expand')
         details.hidden = !expandedLists.has(key)

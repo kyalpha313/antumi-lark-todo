@@ -211,6 +211,9 @@ it.each(['detail', 'family', 'preview'])('%s 收到 401 立即撤下快照，暂
   const after = await m.page('list', { client: true, refresh: true }) as Board
   expect(after.visibility).not.toBe(before.visibility)
   expect(after.rows).toHaveLength(1)
+  expect(after.sync?.pending).toBe(true)
+  expect(m.badges.at(-1)).toBeNull()
+  await m.schedule()
   expect(m.badges.at(-1)).toBe(1)
 })
 
@@ -255,6 +258,7 @@ it('忽略期间变为已完成或外部会话持有，批量撤销使用新摘�
   m.fixture().get(T)!.completedAt = Date.now() - 1000
   m.fixture().get(OTHER)!.session = '外部会话｜c2'
   await m.page('list', { client: true, refresh: true })
+  await m.schedule()
   const n = m.calls.length
   await m.page('restore', { tasks: [T, OTHER, OTHER] })
   expect(m.badges.at(-1)).toBe(1)
@@ -346,6 +350,8 @@ it('同名档案已通过主动刷新恢复时，早于失效的迟到请求不�
     await m.page('list', { client: true, refresh: true })
   } finally { release.resolve() }
   await expect(old).rejects.toThrow()
+  expect((await m.snapshot()).sync?.paused).toBeFalsy()
+  await m.schedule()
   expect(m.badges.at(-1)).toBe(1)
   expect((await m.snapshot()).rows).toHaveLength(1)
 })

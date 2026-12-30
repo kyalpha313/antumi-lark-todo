@@ -209,7 +209,7 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
           const result = await service.resume(guid, id, execute ? field(args, 'token') : undefined)
           if (!execute) return show(result)
           transferred = true
-          const titleProblem = await service.syncTitle(id, false, 'tool')
+          const titleProblem = await service.syncTitle(id)
           return show({ ...result, titleProblem: titleProblem ?? null })
         } catch (error) {
           pauseIfUnauthorized(context, account, signature, error)

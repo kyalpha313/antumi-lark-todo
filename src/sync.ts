@@ -1,3 +1,4 @@
+import { readWindow, retryTime, WindowEnd, transient } from './read-window.js'
 import { randomUUID } from 'node:crypto'
 import { PluginError } from '@antumi/plugin-sdk'
 import { BudgetError, deadlineOf } from './budget.js'
@@ -14,7 +15,7 @@ import { viewEvidence, viewScope } from './view-evidence.js'
 import { work } from './work.js'
 
 type State = {
-  scope: string; failures: number; completed?: number; retryAt?: number; message?: string
+  scope: string; failures: number; clicked?: number; completed?: number; retryAt?: number; message?: string
   run?: { mode: 'open' | 'done'; token?: string; step: string; through?: number }
 }
 const key = (profile: string) => scope(profile) + 'sync'
@@ -106,24 +107,29 @@ export async function syncActive(context: Context, lark: Lark, transport: Transp
       const paused = !!local.get(prefix + 'sync-paused')
       if (paused && !account.profileIdentity && !request) return
       if (!account.profileIdentity && profiles) return
+      const window = readWindow(lark, manual ? 2 : Infinity)
       let slice: ReturnType<typeof listBatch> | undefined
       try {
         // A bound identity can be checked locally even when the next round isn't due.
         await guard?.()
         if (paused) local.delete(prefix + 'sync-paused')
         if ((state.retryAt ?? 0) > Date.now() || coolingOff(context, profile)) return
-        if (request?.step && state.run?.step !== request.step) return state.run?.step
+        if (manual) {
+          if (request?.step || state.clicked && entered - state.clicked < 2500) return
+          state.clicked = entered
+          local.set(key(profile), state)
+        }
         if (!state.run) {
           if (!local.get(prefix + 'sync-request') && state.completed &&
               (manual ? state.completed >= entered : Date.now() - state.completed < 15 * 60_000)) return
           state.run = { mode: 'open', step: randomUUID() }
           local.setMany([[key(profile), state], [prefix + 'sync-request', false]])
         }
-        const service = work(context, account, lark, transport, guard, true)
+        const service = work(context, account, window.read, transport, guard, true)
         const evidence = viewEvidence(context, account)
         while (state.run) {
           const { mode, token } = state.run
-          slice = listBatch(context, account, mode, !!manual, token, evidence.begin, true)
+          slice = listBatch(context, account, mode, !!manual, token, evidence.begin, true, Math.min(18, window.left()))
           const result = await serial(context, boardKey(profile, mode),
             () => service.board(mode, async () => {}, !!manual, token, slice), false)
           await guard?.()
@@ -158,7 +164,7 @@ export async function syncActive(context: Context, lark: Lark, transport: Transp
           if (mode === 'open') {
             state.run = { mode: 'done', step: randomUUID(), through: slice.observed }
             local.set(key(profile), state)
-            if (deadlineOf(context) - at < 11_000) return state.run.step
+            if (!window.left() || deadlineOf(context) - at < 11_000) return state.run.step
           } else {
             compactChanges(context, account, state.run.through ?? 0)
             delete state.run
@@ -174,13 +180,21 @@ export async function syncActive(context: Context, lark: Lark, transport: Transp
           return
         }
         const limit = coolingOff(context, profile) ?? rateLimit(error)
-        if (!limit && !expected(error) && !context.signal.aborted) throw error
-        const retryAt = limit?.retryAt ?? Date.now() + (limit?.waitMs ?? 60_000)
+        if (error instanceof WindowEnd && slice && state.run && !limit) {
+          state.run = { ...state.run, token: slice.checkpoint(), step: randomUUID() }
+          local.set(key(profile), state)
+          return
+        }
+        if (!limit && !transient(error) && !expected(error) && !context.signal.aborted) throw error
+        const retryAt = retryTime(limit ?? error, state.failures)
         if (slice && state.run) state.run = { ...state.run, token: slice.checkpoint(retryAt), step: randomUUID() }
         state.failures = slice?.advanced ? 0 : state.failures + 1
         state.retryAt = retryAt
-        state.message = limit ? '飞书请求已限流。' : '同步未完成，稍后将重试。'
+        if (limit) state.message = '飞书请求已限流。'
+        else delete state.message
         local.set(key(profile), state)
+      } finally {
+        if (current()) local.set(prefix + 'sync-sample', { ...window.stats(), manual: !!manual, retries: state.failures })
       }
     }, false)
   } catch (error) {

@@ -59,7 +59,9 @@ describe('刷新清单', () => {
     delete draft.lists[0]!.groups[0]!.path
     made.catalog.set('fixture', [{ guid: 'L1', name: '改名后的清单', groups: [{ guid: 'G1', name: '新分组名' }, { guid: 'G0', name: '新增分组' }] },
       { guid: 'L4', name: '新增清单', groups: [] }])
-    const fresh = await made.page<Account>('refresh_lists', active)
+    const catalog = await made.page<Account>('refresh_lists', active)
+    expect(catalog.lists[0]!.groups).toEqual(first.lists[0]!.groups)
+    const fresh = await made.page<Account>('refresh_lists', { ...active, groupOf: 'L1' })
     expect(fresh.lists).toMatchObject([
       { id: 'L1', name: '改名后的清单', hidden: true, path: '/work/a', groups: [
         { id: 'G1', name: '新分组名', path: '/work/alternate' }, { id: 'G9', missing: true, path: '/work/old' }, { id: 'G0', missing: false }
@@ -73,14 +75,14 @@ describe('刷新清单', () => {
   it('同时请求只加载一次，失败保留之前数据并可重试', async () => {
     const made = setup()
     made.reject.sections = 'L1'
-    await expect(made.page('refresh_lists', active)).rejects.toThrow('分组权限不足')
+    await expect(made.page('refresh_lists', { ...active, groupOf: 'L1' })).rejects.toThrow('分组权限不足')
     expect(made.local.get('v4:account:fixture')).toEqual(account())
     made.reject.sections = ''
     made.calls.length = 0
     const result = await Promise.all([made.page('refresh_lists', active), made.page('refresh_lists', active)])
     expect(result[0]).toEqual(result[1])
     expect(made.calls.filter(({ cmd }) => cmd === 'task tasklists list')).toHaveLength(2)
-    expect(made.calls.filter(({ cmd }) => cmd === 'task sections list')).toHaveLength(3)
+    expect(made.calls.filter(({ cmd }) => cmd === 'task sections list')).toHaveLength(0)
   })
   it('分页异常时不会误把全部清单标为消失', async () => {
     const made = setup()

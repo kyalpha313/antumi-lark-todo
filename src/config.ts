@@ -3,9 +3,9 @@ import { agentCatalog, chooseAgent } from './agents.js'
 import { PluginError, type PluginCallFields } from '@antumi/plugin-sdk'
 import path from 'node:path'
 import { readLegacy, validLegacy, type Legacy, type Lark } from './lark.js'
-import { taskApi } from './todos.js'
+import { advance, discoveryKey, pendingDiscovery, type Discovery } from './discovery.js'
 import { serial, storage } from './storage.js'
-import { regulatedLark, type Transport } from './rate.js'
+import { coolingOff, type Transport } from './rate.js'
 import { MAX_GUIDE } from './guides.js'
 import { defaults, readPreferences } from './preferences.js'
 import { accessMessage, LEGACY_SOURCE_CHANGED, WRITE_ACCESS, type WriteAccess } from './access.js'
@@ -248,6 +248,13 @@ export async function saveSettings(context: Context, original: Account, draft: A
     local.setMany([[configKey(profile), account], [ACTIVE, profile],
       ...(!stored || local.get(ACTIVE) !== profile || identity !== stored.profileIdentity || visibleIds(stored) !== visibleIds(account)
         ? changedRange(account) : []), ...(!stored && current.legacy ? [[LEGACY_IMPORTED, profile] as const] : [])])
+    const job = pendingDiscovery(context, profile)
+    if (job && job.revision === current.revision && job.source === current.legacySource && job.identity === identity) {
+      delete job.source
+      job.revision = account.revision
+      job.epoch = local.get(scope(profile) + 'access-epoch') as string
+      local.set(discoveryKey(profile), job)
+    }
     return account
   })
 }
@@ -272,8 +279,8 @@ export function mergeLists(previous: Directory[], live: LiveList[]): Directory[]
 
 const refreshing = new Map<string, Promise<Account>>()
 export function refreshLists(context: Context, account: Account, lark: Lark, transport: Transport, expectedRevision: number,
-    verify: (current: Account) => Promise<string | undefined>, selectedIdentity?: unknown): Promise<Account> {
-  const key = JSON.stringify([context.dataDir, account.profile, account.legacySource, expectedRevision, selectedIdentity])
+    verify: (current: Account) => Promise<string | undefined>, selectedIdentity?: unknown, groupOf?: string, background = false): Promise<Account & { discovering?: boolean }> {
+  const key = JSON.stringify([context.dataDir, account.profile, account.legacySource, expectedRevision, selectedIdentity, groupOf])
   const existing = refreshing.get(key)
   if (existing) return existing
   const pending = serial(context, `${scope(account.profile)}catalog`, async () => {
@@ -283,26 +290,58 @@ export function refreshLists(context: Context, account: Account, lark: Lark, tra
     if (current.revision !== expectedRevision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
     assertLegacySource(account.legacySource, current)
     const identity = await verify(current)
-    const checkedKey = `${scope(account.profile)}catalog-checked`
+    const prefix = scope(account.profile)
+    const epoch = cache.get(prefix + 'access-epoch') as string | undefined
+    const pendingKey = discoveryKey(account.profile)
+    const preview = saved ?? withPreviewCatalog(cache, current, identity)
+    const pending = pendingDiscovery(context, account.profile)
+    const matching = pending && pending.identity === identity && pending.source === current.legacySource &&
+      pending.revision === current.revision && pending.epoch === epoch
+    if (background && (!matching || pending.groupOf !== groupOf)) return preview
+    if (matching && (!background || pending.retryAt && pending.retryAt > Date.now())) return { ...preview, discovering: true }
+    if (groupOf && !preview.lists.some(list => list.id === groupOf && !list.missing))
+      throw new PluginError('该清单不在当前目录')
+    const checkedKey = prefix + 'catalog-checked' + (groupOf ? ':' + groupOf : '')
     const previous = cache.get(checkedKey) as { at: number; revision: number; source?: string; identity?: string } | undefined
-    if (previous?.revision === current.revision && previous.source === current.legacySource && previous.identity === identity && Date.now() - previous.at < 2500)
-      return saved ?? withPreviewCatalog(cache, current, identity)
-    const live = await taskApi(transport(context, account.profile, lark), account.profile, context.signal).catalog()
+    if (!background && previous?.revision === current.revision && previous.source === current.legacySource && previous.identity === identity && Date.now() - previous.at < 2500)
+      return preview
+    const job: Discovery = matching ? pending : { profile: current.profile, identity, revision: current.revision,
+      source: current.legacySource, epoch, groupOf, items: [], cursors: [], failures: 0, at: Date.now() }
+    if (coolingOff(context, current.profile)) {
+      cache.set(pendingKey, job)
+      return { ...preview, discovering: true }
+    }
+    const live = await advance(context, job, lark, transport, background, async () => {
+      if (epoch !== cache.get(prefix + 'access-epoch') ||
+          storedAccount(cache, account.profile)?.revision !== saved?.revision)
+        throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+      if (identity && await verify(current) !== identity)
+        throw new PluginError('飞书档案身份或目录已变化。请在「连接」刷新后重新选择。')
+    })
     return serial(context, scope(account.profile), async () => {
       const local = storage(context)
       const saved = storedAccount(local, account.profile)
       const current = saved ? { ...saved, prefs: readPreferences(saved.prefs).prefs } : account
       if (current.revision !== expectedRevision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
       assertLegacySource(account.legacySource, current)
-      if (identity && await verify(current) !== identity) throw new PluginError('飞书档案身份或目录已变化。请在「连接」刷新后重新选择。')
+      if (await verify(current) !== identity) throw new PluginError('飞书档案身份或目录已变化。请在「连接」刷新后重新选择。')
       const preview = saved ? current : withPreviewCatalog(local, current, identity)
-      const next = { ...preview, lists: mergeLists(preview.lists, live), revision: current.revision + (saved ? 1 : 0) }
+      if (epoch !== local.get(prefix + 'access-epoch')) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+      if (!live) return { ...preview, discovering: true }
+      const lists = groupOf ? preview.lists.map(list => list.id !== groupOf ? list : {
+        ...list, groups: mergeCatalog(list.groups, live, (group, old) => ({ ...old, ...group, missing: false }))
+      }) : mergeCatalog(preview.lists, live, (item, old) => ({
+        path: null, hidden: preview.lists.length > 0, numberField: '', groups: [], ...old, id: item.id, name: item.name, missing: false
+      }))
+      const changed = !groupOf || JSON.stringify(lists) !== JSON.stringify(preview.lists)
+      const next = { ...preview, lists, revision: current.revision + (saved && changed ? 1 : 0) }
       const provenance = { ...(current.legacySource ? { source: current.legacySource } : {}), ...(identity ? { identity } : {}) }
-      if (saved) local.setMany([[configKey(account.profile), { ...saved, lists: next.lists, revision: next.revision }],
-        [scope(account.profile) + 'revoked', []],
-        ...(visibleIds(saved) !== visibleIds(next) || (local.get(scope(account.profile) + 'revoked') as string[] | undefined)?.length ? changedRange(next) : [])])
-      else local.set(catalogKey(account.profile), { ...provenance, lists: next.lists })
-      local.set(checkedKey, { ...provenance, at: Date.now(), revision: next.revision })
+      if (saved && changed) local.setMany([[configKey(account.profile), { ...saved, lists: next.lists, revision: next.revision }],
+        ...(!groupOf ? [[prefix + 'revoked', [] as string[]] as const] : []),
+        ...(!groupOf && (visibleIds(saved) !== visibleIds(next) || (local.get(scope(account.profile) + 'revoked') as string[] | undefined)?.length) ? changedRange(next) : [])])
+      else if (!saved) local.set(catalogKey(account.profile), { ...provenance, lists: next.lists })
+      local.delete(pendingKey)
+      local.set(checkedKey, { ...provenance, at: Date.now(), from: current.revision, revision: next.revision })
       return next
     })
   })

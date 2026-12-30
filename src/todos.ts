@@ -245,14 +245,6 @@ export function taskApi(run: Lark, profile: string, signal: AbortSignal) {
     async inventoryChildren(parent: string, before: () => void, batch?: ReturnType<typeof listBatch>) {
       return inventoryRows(await childPages(parent, before, batch), parent)
     },
-    async catalog() {
-      const lists = await listCatalog()
-      return limited(lists, async (list) => {
-        const id = idOf(list.guid)
-        if (!id || typeof list.name !== 'string') throw new PluginError('飞书返回了缺少 ID 或名称的清单')
-        return { id, name: list.name as string, groups: await groups(id) }
-      })
-    },
     groups, listTasks,
     async tasks(lists: string[], completed: boolean, since = 0) {
       const tasks = (await listTasks(lists, completed)).filter((task) => !completed || !task.completedAt || task.completedAt >= since)

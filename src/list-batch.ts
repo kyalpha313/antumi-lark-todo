@@ -1,3 +1,4 @@
+import { WindowEnd } from './read-window.js'
 import { authFailure } from './access.js'
 import { randomUUID } from 'node:crypto'
 import { PluginError } from '@antumi/plugin-sdk'
@@ -24,7 +25,7 @@ export class RevokedList extends PluginError {
 }
 export { authFailure } from './access.js'
 export function checkSyncError(error: unknown) {
-  if (error instanceof OperationGuardError || authFailure(error) || error instanceof TypeError ||
+  if (error instanceof WindowEnd || error instanceof OperationGuardError || authFailure(error) || error instanceof TypeError ||
       error instanceof ReferenceError || error instanceof RangeError || error instanceof SyntaxError) throw error
   const limit = rateLimit(error)
   if (limit) throw limit
@@ -42,7 +43,7 @@ function compact(page: Json, fields: Set<string>): Json {
   return { items, has_more: page.has_more, page_token: page.page_token }
 }
 
-export function listBatch(context: Context, account: Account, mode: Mode, refresh: boolean, token: string | undefined, begin: () => number, managed = false) {
+export function listBatch(context: Context, account: Account, mode: Mode, refresh: boolean, token: string | undefined, begin: () => number, managed = false, allowance = 18) {
   const local = storage(context)
   const key = scope(account.profile) + (managed ? 'sync-batch:' : 'list-batch:') + mode
   const signature = JSON.stringify([viewScope(context, account), account.sessionField, account.prefs.numbering,
@@ -62,7 +63,7 @@ export function listBatch(context: Context, account: Account, mode: Mode, refres
   let paused = false
   // Leave room for queued requests, host lookups and rendering before the 25 s page deadline.
   const reserve = () => {
-    if (paused || requests >= 18 || deadlineOf(context) - Date.now() < 11_000) {
+    if (paused || requests >= allowance || deadlineOf(context) - Date.now() < 11_000) {
       paused = true
       return false
     }
