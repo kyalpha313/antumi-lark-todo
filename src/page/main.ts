@@ -577,13 +577,85 @@ function start(host: PageHost, root: HTMLElement): void {
     } finally { if (scope === scopeVersion) { busy.delete(rootId); draw() } }
   }
 
-  const openChat = async (row: Row) => {
-    if (!row.conversation) return
-    const scope = scopeVersion
+  // The page bridge accepts web links only. Antumi's official landing page
+  // uses the UUID fragment to open the app. The bridge has no success callback.
+  type OpenRequest = { id: string; scope: number; until: number }
+  let opening: OpenRequest | undefined
+  const copyLink = async (url: string, request: OpenRequest) => {
+    if (request !== opening || request.scope !== scopeVersion) return
     try {
-      await host.call('open', { conversation: row.conversation.id })
-      if (scope === scopeVersion) say(`请点系统通知打开会话。也可在 Antumi 找到「${row.conversation.title}」。`)
-    } catch (error) { if (scope === scopeVersion) say(`会话「${row.conversation.title}」。${errorText('发送通知失败', error)}`) }
+      await navigator.clipboard.writeText(url)
+      if (request === opening && request.scope === scopeVersion) say('会话链接已复制')
+    } catch {
+      // Clipboard access can be unavailable inside a sandboxed plugin frame.
+      if (request !== opening || request.scope !== scopeVersion) return
+      const popup = dialog('复制会话链接')
+      const link = element('textarea', 'conversation-link')
+      link.rows = 3
+      link.setAttribute('aria-label', '会话链接')
+      link.readOnly = true
+      link.value = url
+      popup.body.append(link)
+      popup.status.textContent = '请按 ⌘C 或 Ctrl+C 复制，在系统浏览器中打开。'
+      popup.close.textContent = '关闭'
+      say('')
+      present(popup)
+      link.focus()
+      link.select()
+    }
+  }
+  const targets = new WeakMap<HTMLButtonElement, string>()
+  const chatButton = (id: string) => {
+    const control = button('打开会话', async () => {
+      if (opening?.id === id && opening.scope === scopeVersion && opening.until > Date.now()) return
+      const request = { id, scope: scopeVersion, until: Infinity }
+      opening = request
+      control.setAttribute('aria-busy', 'true')
+      say('正在打开会话…')
+      try {
+        const target = await taskCall<{ id: string } | { unavailable: true }>('open', { profile, conversation: id })
+        if (request !== opening || request.scope !== scopeVersion) return
+        // A background repaint can replace the button while conversations.get is in flight.
+        if (!control.isConnected && !Array.from(root.querySelectorAll('button')).some(b => targets.get(b) === id)) {
+          say('任务列表已更新，请重新选择会话。')
+          return
+        }
+        if ('unavailable' in target) {
+          say('当前主机找不到此会话，或插件无权查看。', button('如何处理', () => {
+            if (request.scope !== scopeVersion) return
+            const popup = dialog('找不到关联会话')
+            popup.body.append(
+              element('p', '', '请先核对当前主机和会话访问权限。若原会话仍在，请保留任务关联。'),
+              element('p', '', '只有确认原会话已删除，且希望解除关联时，才在飞书中清空这条任务的「Antumi 会话」字段，再刷新待办。若出现「核实关联」，按提示确认。')
+            )
+            popup.close.textContent = '知道了'
+            say('')
+            present(popup)
+          }, 'chat-link-action'))
+          return
+        }
+        if (target.id !== id) throw new Error('会话关联已变化')
+        const url = 'https://antumi.top/open/?lk_jump_to_browser=true#' + target.id
+        const copy = button('复制链接', () => void copyLink(url, request), 'chat-link-action')
+        try {
+          host.open(url)
+          say('若浏览器询问，请允许打开 Antumi。', copy)
+        } catch {
+          say('无法打开浏览器，请复制会话链接。', copy)
+        }
+        request.until = Date.now() + 3000
+      } catch {
+        if (request === opening && request.scope === scopeVersion)
+          say('无法访问关联会话，请刷新任务并检查会话是否仍可用。')
+      } finally {
+        if (opening === request && request.until === Infinity) opening = undefined
+        control.setAttribute('aria-busy', 'false')
+      }
+    })
+    targets.set(control, id)
+    control.title = '通过浏览器打开关联的 Antumi 会话'
+    control.append(icon('external'))
+    return control
   }
 
   const names = (at: Membership) => {
@@ -834,7 +906,7 @@ function start(host: PageHost, root: HTMLElement): void {
       actions.append(detail)
     }
     if (writeAccess) {
-      if (row.conversation) actions.append(button('打开会话', () => void openChat(row)))
+      if (row.conversation) actions.append(chatButton(row.conversation.id))
     } else if (row.ignored) {
       if (mode === 'ignored') {
         const group = row.ignoreRoot === row.guid ? boards.ignored?.rows.filter(item =>
@@ -844,7 +916,7 @@ function start(host: PageHost, root: HTMLElement): void {
           () => void restore(batch ? group : [row.guid], profile, row.ignoreUndo, rootRow.guid)))
       }
     } else if (row.completedAt) {
-      if (row.conversation) actions.append(button('打开会话', () => void openChat(row)))
+      if (row.conversation) actions.append(chatButton(row.conversation.id))
     } else if (outcome) {
       const pending = claimBusy.has(key)
       const wait = outcome.retryAt && !outcome.message.includes('可重试')
@@ -853,9 +925,8 @@ function start(host: PageHost, root: HTMLElement): void {
       summary.setAttribute('role', 'status')
       main.append(summary)
       if (outcome.conversation) {
-        const conversation = { id: outcome.conversation, title: row.conversation?.id === outcome.conversation ? row.conversation.title : outcome.title ?? outcome.conversation, waiting: false, gone: false }
-        actions.append(button('打开会话', () => void openChat({ ...row, conversation })))
-      } else if (row.conversation) actions.append(button('打开会话', () => void openChat(row)))
+        actions.append(chatButton(outcome.conversation))
+      } else if (row.conversation) actions.append(chatButton(row.conversation.id))
       const add = (text: string, act: () => void) => {
         const control = button(pending ? '处理中…' : text, act)
         control.disabled = pending
@@ -871,13 +942,13 @@ function start(host: PageHost, root: HTMLElement): void {
       else if (outcome.kind === 'failed') add(row.pending ? '继续原领取' : '重试领取', () => void claim(row))
     } else if (row.pending || !stale && (row.ignoreOnly || row.stage === '待领取' && row.groupKnown)) {
       if (row.pending || !row.ignoreOnly && !row.conversation) actions.append(button(row.pending ? '重试领取' : '领取', () => void claim(row)))
-      if (row.pending && row.conversation) actions.append(button('打开会话', () => void openChat(row)))
+      if (row.pending && row.conversation) actions.append(chatButton(row.conversation.id))
       if (!row.pending && !row.conversation && !row.release) {
         const skip = button(ignoreErrors.has(row.guid) ? '重试忽略' : '忽略', () => void ignore(row, tree), 'ignore')
         skip.title = row.parent ? '仅忽略此项' : '忽略此项及当前可忽略的子任务'
         actions.append(skip)
       }
-    } else if (row.conversation) actions.append(button('打开会话', () => void openChat(row)))
+    } else if (row.conversation) actions.append(chatButton(row.conversation.id))
     if (!writeAccess && row.release && !stale && !row.pending && !outcome && !row.completedAt) {
       const release = row.release
       actions.append(button('核实关联', () => {

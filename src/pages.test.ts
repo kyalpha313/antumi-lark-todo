@@ -983,3 +983,29 @@ it('重复核实时拒绝旧尝试版本，外部已完成返回可持久展示�
   const terminal = await made.page('claim_status', { task: T, verify: true, version: info.version, attempt: info.attempt })
   expect(terminal).toMatchObject({ terminal: true, message: '任务已完成', version: info.version, sequence: (info.sequence ?? 0) + 1 })
 })
+
+describe('会话链接', () => {
+  const id = '27d16c27-d9f4-4078-925f-8598ffcc1234'
+  it('仅核对本机会话，拒绝非法、已删除及其他档案的目标', async () => {
+    const m = setup({ chats: [id] })
+    const open = (conversation: string, profile = 'fixture') => m.page('open', { conversation, profile })
+    expect(await open(id)).toEqual({ id })
+    await expect(open(id, 'another')).rejects.toThrow('账号已切换')
+    await expect(open(id + '/redirect')).rejects.toThrow('会话标识')
+    await expect(m.page('open', { conversation: id, visibility: 'expired' })).rejects.toThrow('范围已变化')
+    m.chats.delete(id)
+    expect(await open(id)).toEqual({ unavailable: true })
+    expect(m.plugin.calls.some(c => c.method === 'notify')).toBe(false)
+    expect(m.calls).toHaveLength(0)
+  })
+
+  it.each([true, false])('领取成功通知仍遵循设置 %s', async notify => {
+    const first = account()
+    first.prefs.notify = notify
+    const m = setup({ first })
+    const won = await m.claim(await m.preview())
+    const sent = m.plugin.calls.filter(c => c.method === 'notify')
+    expect(sent).toHaveLength(notify ? 1 : 0)
+    if (notify) expect(sent[0]!.params).toMatchObject({ open: { kind: 'conversation', id: won.conversation } })
+  })
+})

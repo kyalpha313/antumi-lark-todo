@@ -28,6 +28,9 @@ button[aria-pressed='true'] { background: var(--fill-2); font-weight: 600; }
 .action { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
 .action:empty, .notes:empty { display: none; }
 .action button { min-width: 68px; background: var(--surface, var(--bg)); border-color: color-mix(in srgb, var(--text) 24%, var(--bg)); }
+.action button > svg { width: 13px; height: 13px; margin-left: 4px; vertical-align: -2px; }
+.action button[aria-busy=true] { cursor: progress; }
+.conversation-link { width: 100%; color: inherit; background: var(--bg); border: 1px solid var(--border); padding: 8px; }
 .action .ignore { color: var(--inbox-muted); }
 .action button:hover:enabled { background: var(--fill); border-color: var(--text-muted); }
 .notes { margin-top: 4px; }
@@ -120,6 +123,8 @@ svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; s
   background: var(--surface, var(--bg)); box-shadow: 0 4px 20px #0002;
 }
 .notice > span { flex: 1; }
+.reader-modal .toast:has(.chat-link-action) { bottom: calc(max(6dvh, 50dvh - 350px) + 76px); }
+.inbox-layout:has(.reader-side:not([hidden])) > .toast:has(.chat-link-action) { bottom: 88px; }
 .reader-side { display: flex; width: 54%; min-width: 0; margin-left: 18px; border-left: 1px solid var(--border); background: var(--surface, var(--bg)); }
 dialog.reader-modal { padding: 0; width: min(640px, 94vw); height: min(700px, 88dvh); background: var(--surface, var(--bg)); }
 .reader { height: 100%; padding-inline: clamp(14px, 2vw, 24px); }

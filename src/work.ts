@@ -1771,7 +1771,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (stored.notify === true && prefs.notify === true) {
       try {
         await checkCurrent()
-        await point(context, id, stored.title)
+        await notifyClaim(context, id, stored.title)
       } catch (error) { errors.push(`发送领取通知失败：${problem(error)}`) }
     }
     const start = startRecord(guid)
@@ -2566,7 +2566,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     } }
 }
 
-export function point(context: Context, id: string, title: string) {
+function notifyClaim(context: Context, id: string, title: string) {
   return context.host.call('notify', { title: '点这里打开会话', body: title.slice(0, 300), open: { kind: 'conversation', id } })
 }
 
