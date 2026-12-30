@@ -1160,3 +1160,29 @@ it.each([true, false])('会话链接区分宿主找不到目标与临时故障�
   expect(m.fixture().get(T)?.session).toBe(session)
   expect(m.calls).toHaveLength(calls)
 })
+
+it.each([false, true])('重绘预览时焦点留在主任务的会话入口（主子共用会话 %s）', async shared => {
+  const parent = '234bad22-0000-4000-8000-000000000011'
+  const child = shared ? parent : '234bad22-0000-4000-8000-000000000012'
+  const m = setup({ listing: 'complete', chats: [parent, child], task: { session: '同名｜' + parent } })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: '合成子项', session: '同名｜' + child }))
+  await m.plugin.schedule('sync')
+  const root = await mount(m.page)
+  await press(await area(root, 'inbox-list'), '测试任务')
+  const panel = await area(root, 'reader-side')
+  const footer = () => find(panel, node => node.tag === 'footer')
+  await shows(panel, '合成子项')
+  const childRow = await find(panel, node => node.className === 'reader-child')
+  await shows(childRow, '打开会话')
+  const before = await getButton(await footer(), '打开会话')
+  before.focus()
+  // Programmatic click repaints the reader without moving keyboard focus.
+  await press(panel, '任务说明')
+  const after = await getButton(await footer(), '打开会话')
+  expect(after === before).toBe(false)
+  expect(focused() === after).toBe(true)
+  focused().click()
+  await shows(root, '复制链接')
+  const host = await connect.mock.results.at(-1)!.value
+  expect(host.open).toHaveBeenCalledExactlyOnceWith('https://antumi.top/open/?lk_jump_to_browser=true#' + parent)
+})

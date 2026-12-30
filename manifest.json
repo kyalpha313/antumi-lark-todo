@@ -1,10 +1,10 @@
 {
   "id": "kyalpha313.lark-todo",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "name": "飞书待办",
   "description": "在 Antumi 浏览、领取和验收飞书待办，按账号配置项目目录与工作指引。",
   "engines": {
-    "antumi": ">=0.23.4 <1.0.0"
+    "antumi": ">=0.25.0 <1.0.0"
   },
   "icon": {
     "file": "icon.svg"

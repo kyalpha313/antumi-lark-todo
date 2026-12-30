@@ -605,7 +605,7 @@ function start(host: PageHost, root: HTMLElement): void {
     }
   }
   const targets = new WeakMap<HTMLButtonElement, string>()
-  const chatButton = (id: string) => {
+  const chatButton = (task: string, id: string) => {
     const control = button('打开会话', async () => {
       if (opening?.id === id && opening.scope === scopeVersion && opening.until > Date.now()) return
       const request = { id, scope: scopeVersion, until: Infinity }
@@ -652,6 +652,8 @@ function start(host: PageHost, root: HTMLElement): void {
         control.setAttribute('aria-busy', 'false')
       }
     })
+    // Parent and child actions can have the same label and even the same chat.
+    control.dataset.reader = 'open:' + task + ':' + id
     targets.set(control, id)
     control.title = '通过浏览器打开关联的 Antumi 会话'
     control.append(icon('external'))
@@ -906,7 +908,7 @@ function start(host: PageHost, root: HTMLElement): void {
       actions.append(detail)
     }
     if (writeAccess) {
-      if (row.conversation) actions.append(chatButton(row.conversation.id))
+      if (row.conversation) actions.append(chatButton(row.guid, row.conversation.id))
     } else if (row.ignored) {
       if (mode === 'ignored') {
         const group = row.ignoreRoot === row.guid ? boards.ignored?.rows.filter(item =>
@@ -916,7 +918,7 @@ function start(host: PageHost, root: HTMLElement): void {
           () => void restore(batch ? group : [row.guid], profile, row.ignoreUndo, rootRow.guid)))
       }
     } else if (row.completedAt) {
-      if (row.conversation) actions.append(chatButton(row.conversation.id))
+      if (row.conversation) actions.append(chatButton(row.guid, row.conversation.id))
     } else if (outcome) {
       const pending = claimBusy.has(key)
       const wait = outcome.retryAt && !outcome.message.includes('可重试')
@@ -925,8 +927,8 @@ function start(host: PageHost, root: HTMLElement): void {
       summary.setAttribute('role', 'status')
       main.append(summary)
       if (outcome.conversation) {
-        actions.append(chatButton(outcome.conversation))
-      } else if (row.conversation) actions.append(chatButton(row.conversation.id))
+        actions.append(chatButton(row.guid, outcome.conversation))
+      } else if (row.conversation) actions.append(chatButton(row.guid, row.conversation.id))
       const add = (text: string, act: () => void) => {
         const control = button(pending ? '处理中…' : text, act)
         control.disabled = pending
@@ -942,13 +944,13 @@ function start(host: PageHost, root: HTMLElement): void {
       else if (outcome.kind === 'failed') add(row.pending ? '继续原领取' : '重试领取', () => void claim(row))
     } else if (row.pending || !stale && (row.ignoreOnly || row.stage === '待领取' && row.groupKnown)) {
       if (row.pending || !row.ignoreOnly && !row.conversation) actions.append(button(row.pending ? '重试领取' : '领取', () => void claim(row)))
-      if (row.pending && row.conversation) actions.append(chatButton(row.conversation.id))
+      if (row.pending && row.conversation) actions.append(chatButton(row.guid, row.conversation.id))
       if (!row.pending && !row.conversation && !row.release) {
         const skip = button(ignoreErrors.has(row.guid) ? '重试忽略' : '忽略', () => void ignore(row, tree), 'ignore')
         skip.title = row.parent ? '仅忽略此项' : '忽略此项及当前可忽略的子任务'
         actions.append(skip)
       }
-    } else if (row.conversation) actions.append(chatButton(row.conversation.id))
+    } else if (row.conversation) actions.append(chatButton(row.guid, row.conversation.id))
     if (!writeAccess && row.release && !stale && !row.pending && !outcome && !row.completedAt) {
       const release = row.release
       actions.append(button('核实关联', () => {
