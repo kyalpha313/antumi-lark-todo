@@ -16,7 +16,7 @@ export const YIELD_LIST = Symbol('yield-list')
 type Batch = {
   token: string; scope: string; started: number; observed: number; refresh: boolean
   expires: number; details: Record<string, ReturnType<typeof displayEvidence>>; units: number
-  pages: Record<string, Json>; attempted: string[]; groups: string[]; failed: string[]
+  pages: Record<string, Json>; attempted: string[]; groups: string[]; failed: string[]; denied?: string[]
 }
 
 export class RevokedList extends PluginError {
@@ -52,6 +52,7 @@ export function listBatch(context: Context, account: Account, mode: Mode, refres
   if (!managed && token && !valid)
     throw new PluginError('同步进度已过期，请刷新待办')
   const batch: Batch = valid ? prior : { expires: Date.now() + TTL, units: 0, details: {}, token: '', scope: signature, started: Date.now(), observed: begin(), refresh, pages: {}, attempted: [], groups: [], failed: [] }
+  const denied = batch.denied ??= []
   const initial = batch.units
   const samplesKey = scope(account.profile) + 'sync-versions:' + mode
   const priorDetails = managed ? local.get(samplesKey) as Pick<Batch, 'scope' | 'details'> | undefined : undefined
@@ -102,7 +103,7 @@ export function listBatch(context: Context, account: Account, mode: Mode, refres
     return batch.token
   }
   return {
-    managed, checkpoint, started: batch.started, failed: batch.failed,
+    managed, checkpoint, denied, started: batch.started, failed: batch.failed,
     get advanced() { return batch.units > initial },
     sample(task: Pick<Task, 'guid'>, previous = false): Task | undefined {
       const sample = previous ? (priorDetails?.scope === signature ? priorDetails.details[task.guid] : undefined) : batch.details[task.guid]

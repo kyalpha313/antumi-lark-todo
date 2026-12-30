@@ -79,7 +79,7 @@ function materialize(context: Context, account: Account, mode: Mode, saved: Snap
       if (ready?.scope === saved.scope && ready.field === account.sessionField && ready.order > (row.observed ?? 0))
         return { ...row, prepareField: false, verified: false, claimExact: false }
     }
-    if (fieldChanged) return { ...row, stage: row.completedAt ? '已完成' as const : '待核实' as const,
+    if (fieldChanged) return { ...row, statusDelayed: undefined, stage: row.completedAt ? '已完成' as const : '待核实' as const,
       claimOwner: undefined, claimExact: false, verified: false, conversation: null, number: null }
     return numberChanged ? { ...row, number: null } : row
   })
@@ -119,6 +119,29 @@ export function boardSnapshot(context: Context, account: Account, mode: Mode): B
       recent: account.prefs.recent, zone: account.prefs.zone, partial: true, stale: { message, retryAt } }
   }
   return usable ? materialize(context, account, mode, usable) : null
+}
+
+// Index once per read. A matching snapshot supplies display data only, never
+// an owner proof for a mutation. Later local edits and removals take priority.
+export function previousStatuses(context: Context, account: Account) {
+  const signature = viewScope(context, account)
+  const local = storage(context)
+  const rows = new Map<string, Row>()
+  for (const mode of ['open', 'done'] as const) {
+    const snapshot = local.get(boardKey(account.profile, mode)) as Snapshot | undefined
+    if (snapshot?.scope !== signature || snapshot.field !== account.sessionField) continue
+    for (const item of snapshot.members ?? snapshot.board.rows) {
+      const prior = rows.get(item.guid)
+      if (!prior || (item.observed ?? 0) > (prior.observed ?? 0)) rows.set(item.guid, item)
+    }
+  }
+  for (const [guid, change] of Object.entries(changes(context, account))) {
+    const prior = rows.get(guid)
+    if (!prior || change.order <= (prior.observed ?? 0)) continue
+    if (change.row) rows.set(guid, change.row)
+    else rows.delete(guid)
+  }
+  return rows
 }
 
 export function latestBoardRow(context: Context, account: Account, guid: string): Row | undefined {

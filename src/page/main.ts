@@ -431,6 +431,7 @@ function start(host: PageHost, root: HTMLElement): void {
         (row.parent && familyOf(row.parent)?.rows.find(item => item.guid === row.guid))
       if (!base || !acceptDetail(base, result)) return
       const message = result.completedAt ? '已核实 · 已完成'
+        : result.statusDelayed ? '本次未能更新，仍显示上次确认的状态。'
         : !result.groupKnown ? '任务归属不完整，请核对飞书分组后刷新清单。'
         : result.stage === '待核实' ? result.statusReason ?? '未能确认任务状态或会话关联。请在飞书检查任务和「Antumi 会话」字段的访问权限。'
         : '已核实 · ' + result.stage
@@ -916,9 +917,17 @@ function start(host: PageHost, root: HTMLElement): void {
     const stage = row.ignored ? '已忽略' : row.completedAt ? '已完成' : outcome?.kind === 'failed' ? '领取失败' :
       outcome && ['unknown', 'conflict'].includes(outcome.kind) ? '领取待核实' :
       waiting ? '等你回复' : outcome?.kind === 'linked' && row.stage === '待领取' ? '进行中' : row.stage
-    const status = element('span', 'stage', stage)
-    status.dataset.stage = stage
+    const status = element('span', 'stage', stage === '待核实' ? '待同步' : stage)
+    status.dataset.stage = status.textContent
     status.prepend(icon(stage))
+    if (row.statusDelayed && (!outcome || outcome.kind === 'linked') && !row.pending && !row.ignored) {
+      const hint = element('span', 'status-delayed')
+      hint.title = '本次未能更新，显示上次确认的状态。打开任务预览可重试。'
+      hint.setAttribute('role', 'img')
+      hint.setAttribute('aria-label', hint.title)
+      hint.append(icon('warning'))
+      status.append(hint)
+    }
     meta.append(status)
     if (row.number) meta.append(element('span', 'number', '#' + row.number))
     if (row.parentIgnored) meta.append(element('span', '', row.parentContext ? '主任务已忽略 · ' + row.parentContext.title : '主任务已忽略'))
@@ -1031,7 +1040,7 @@ function start(host: PageHost, root: HTMLElement): void {
     const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000))
     const syncing = manual || !!board?.sync?.pending && !board.sync.message
     const time = board?.syncedAt && new Date(board.syncedAt)
-    const title = '刷新全部清单' + (time ? ' · 上次同步成功 ' + time.toLocaleString() : '')
+    const title = '刷新全部清单' + (time ? ' · 上次清单同步 ' + time.toLocaleString() : '')
     stamp.textContent = seconds ? seconds + ' 秒后可刷新' : syncing ? '正在同步…' :
       time ? '上次同步 ' + time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : ''
     stamp.title = title
@@ -1056,14 +1065,12 @@ function start(host: PageHost, root: HTMLElement): void {
           : button('打开账号设置', () => void settings('连接')))
       parts.push(banner)
     }
-    const unresolved = visible.filter(row => !row.ignored && (row.stage === '待核实' || !row.groupKnown)).length
     if ((loading || board?.partial) && !board?.sync?.paused) {
       const first = element('p', 'sub', loading ? '正在读取本机待办…' : syncing ? '正在首次同步，任务总数待核实' : '还没有完整的同步记录，任务总数待核实。')
       if (!loading && !manual && !seconds) first.append(button('立即刷新', () => void refresh(true), 'bare'))
       first.setAttribute('role', 'status')
       parts.push(first)
     }
-    if (unresolved && !syncing) parts.push(element('p', 'sub', unresolved + ' 条任务状态未更新，可在对应行查看原因'))
     if (failure) {
       const message = element('p', 'late', failure)
       message.setAttribute('role', 'alert')
