@@ -15,7 +15,7 @@ import { BudgetError, deadlineOf } from './budget.js'
 import { readPreferences } from './preferences.js'
 import { changes, saveRows } from './board-changes.js'
 import { checkSyncError, listBatch } from './list-batch.js'
-import { ignoredSamples, latestBoardRow, listError } from './reads.js'
+import { ignoredSamples, latestBoardRow, listError, previousStatuses } from './reads.js'
 import { readCatalog } from './read-catalog.js'
 import { displayEvidence, viewEvidence, viewScope } from './view-evidence.js'
 import { ignoreTree, ignoredRows, visibleEntry, visiblePlaces, type IgnoreEntry } from './ignore.js'
@@ -367,7 +367,24 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     return summaryOwners.get(task.guid) ?? (proof ? proof.id ?? undefined :
       record && record.stage !== '已释放' ? record.id : undefined)
   }
-  function displayStatus(task: Task, record?: Link) {
+  const deniedDetails = new Set<string>()
+  let previousRows: Map<string, Row> | undefined
+  function previousStatus(task: Task) {
+    if (!task.completionKnown || deniedDetails.has(task.guid) || unresolvedWrite(task.guid) ||
+        local.get(pendingKey(task.guid)) || !locations(task).length ||
+        (task.exact && (!task.validFieldSource || !!attribute(task, sessionField)))) return
+    const old = (previousRows ??= previousStatuses(context, account)).get(task.guid)
+    const list = old?.location?.list
+    if (!old || (!old.verified && !old.statusDelayed) || old.ignored || old.pending || old.release ||
+        old.claimVersion !== claimVersion(task.guid) || old.stage === '待核实' ||
+        old.claimFeedback && old.claimFeedback.kind !== 'linked' ||
+        old.parent !== task.parent || old.completedAt !== task.completedAt ||
+        !list || !locations(task).some(at => at.list === list)) return
+    return old
+  }
+  function displayStatus(task: Task, record?: Link, retain = true): {
+    stage: Row['stage']; session: string | null; sessionKnown: boolean; prepareField?: boolean; statusDelayed?: boolean
+  } {
     const raw = sessionEvidence(task, sessionField)
     const prior = raw === undefined ? priorSession(task, record) : undefined
     const unconfigured = !sessionField && task.completionKnown && !task.completedAt && noAssociationHistory(task)
@@ -377,6 +394,16 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const chooseList = candidate && !task.where.length && Boolean(task.parent)
     const inferred = candidate && (checkedOverlay.has(task) || sources.some(at => readable.get(at.list)))
     const session = raw === undefined ? prior ?? (inferred ? null : undefined) : raw
+    if (retain && raw === undefined && !inferred && !prepareField && !chooseList && !releaseCandidate(task)) {
+      // Keep only the previous business status and link. No write or claim
+      // confirmation may use this row as evidence that the field is empty.
+      const old = previousStatus(task)
+      const chat = old?.conversation
+      if (old && (!prior || holder(prior) === chat?.id) && !(old.stage === '待领取' && localReason(task.guid))) {
+        return { stage: old.stage, session: chat ? chat.title + '｜' + chat.id : null,
+          sessionKnown: false, statusDelayed: true as const }
+      }
+    }
     let stage: Row['stage']
     if (task.completedAt) stage = '已完成'
     else if (prepareField || chooseList) stage = '待领取'
@@ -387,7 +414,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     return { ...(prepareField ? { prepareField } : {}), session: session ?? null, sessionKnown: session !== undefined && !prior, stage }
   }
   const row = async (task: Task, hidden: boolean, lookup?: Map<string, Row['conversation']>, strict = false,
-    projection?: { observed: number; lists: Directory[]; parents?: Map<string, Task>; preview?: boolean }): Promise<Row> => {
+    projection?: { observed: number; lists: Directory[]; parents?: Map<string, Task>; preview?: boolean; publishing?: boolean }): Promise<Row> => {
     if (!background && !projection?.preview) fieldStamp(task)
     const revision = claimRevision(task.guid)
     const olderRead = revision.at > openedAt
@@ -396,15 +423,15 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const [record, retry] = await Promise.all([link(task.guid), pending(task.guid)])
     const placement = projection ? visibleLocation(task, projection.lists, projection.parents) : undefined
     const preferred = placement ? placement.at : (await (strict ? effective(task) : effective(task).catch(retainLimit([]))))[0] ?? null
-    const { session, sessionKnown, stage, prepareField } = displayStatus(task, record)
+    const { session, sessionKnown, stage, prepareField, statusDelayed } = displayStatus(task, record, !projection?.publishing)
     const id = holder(session)
     let conversation: Row['conversation'] = null
-    if (id && lookup) conversation = lookup.get(id) ?? { id, title: sessionOf(task, sessionField)?.split('｜')[0] ?? id, waiting: false, gone: !background }
+    if (id && lookup) conversation = lookup.get(id) ?? { id, title: session?.split('｜')[0] ?? id, waiting: false, gone: !background }
     else if (id) {
       try {
         const { conversation: found } = await host.call('conversations.get', { id })
         conversation = { id, title: found.title, waiting: found.state === 'waiting', gone: false }
-      } catch { conversation = { id, title: sessionOf(task, sessionField)?.split('｜')[0] ?? id, waiting: false, gone: true } }
+      } catch { conversation = { id, title: session?.split('｜')[0] ?? id, waiting: false, gone: true } }
     }
     const start = startRecord(task.guid)
     const startRetry = Boolean(start && start.id === id && start.state !== 'unknown')
@@ -415,7 +442,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const statusReason = release ? '任务已更新，未读到原会话。请在飞书确认关联是否已解除。' : stage === '待核实' && preferred ? fieldProblems.get(preferred.list) : undefined
     const ignoreOnly = stage === '待核实' && !retry && !id && !hidden && displayCandidate(task) &&
       locations(task).some(at => fieldProblems.has(at.list))
-    return { ...result, stage, ...(ignoreOnly ? { ignoreOnly } : {}), ...(release ? { release } : {}), ...(prepareField ? { prepareField } : {}), ...(statusReason ? { statusReason } : {}), verified: sessionKnown && task.completionKnown,
+    return { ...result, stage, ...(statusDelayed ? { statusDelayed } : {}),
+      ...(ignoreOnly ? { ignoreOnly } : {}), ...(release ? { release } : {}), ...(prepareField ? { prepareField } : {}), ...(statusReason ? { statusReason } : {}), verified: sessionKnown && task.completionKnown,
       claimOwner: sessionKnown ? id : undefined, claimExact: sessionKnown && task.exact,
       groupKnown: placement?.known ?? (preferred ? task.knownGroups.includes(preferred.list) || !task.where.length : task.groupKnown),
       ...(projection ? { observed: projection.observed } : {}),
@@ -674,6 +702,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     }
     const resolved = new Map(tasks.map((task) => [task.guid, task]))
     const history = new Map(tasks.map((task) => [task.guid, evidence.get(task.guid)]))
+    for (const id of slice?.denied ?? []) deniedDetails.add(id)
     const edited = slice?.managed ? changes(context, account) : {}
     const pending = tasks.filter((task) => {
       const sample = history.get(task.guid)
@@ -709,6 +738,10 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
           return false
         } catch (error) {
           if (slice?.managed) checkSyncError(error)
+          if (/\b(403|404)\b|forbidden|access.denied|permission.denied|无权限|权限不足|无权访问|任务不存在/i.test(String(error))) {
+            deniedDetails.add(task.guid)
+            slice?.denied.push(task.guid)
+          }
           const stopped = isLimit(error) || context.signal.aborted || error instanceof BudgetError
           if (!stopped && slice) {
             slice.attempted.add(task.guid)
@@ -861,10 +894,10 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
           item.groupKnown = false
           item.statusReason = '分组未能核实，请检查清单权限。'
         }
-        if (failed.has(item.guid)) {
+        if (failed.has(item.guid) && !item.statusDelayed) {
           if (!item.conversation && !item.completedAt) item.stage = '待核实'
           item.verified = false
-          item.statusReason = '任务详情未能核实，请检查读取权限。'
+          item.statusReason = deniedDetails.has(item.guid) ? '无法访问任务详情，请检查任务是否仍可见。' : '暂时无法读取任务详情，请稍后重试。'
         }
       }
     }
@@ -1224,7 +1257,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       family: { ...(incomplete ? { warning: children.warning?.message ?? '子任务未全部读取，请按需刷新。' } : {}),
         tasks: await limited(related, async (item) => {
           const status = displayStatus(item, await link(item.guid))
-          return { ...briefly(item), stage: status.stage, conversation: holder(status.session) }
+          return { ...briefly(item), stage: status.stage, conversation: holder(status.session), ...(status.statusDelayed ? { statusDelayed: true } : {}) }
         }), ignored: scoped.length - available.length, complete: !incomplete,
         total: lists.some(list => list.hidden || list.missing) ? related.length + scoped.length - available.length : found.total }
     }
@@ -2509,7 +2542,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
           rows[guid] = { order, row: null }
           continue
         }
-        const next = await row(task, false, new Map(), false, { observed: order, lists, parents: fresh })
+        const next = await row(task, false, new Map(), false, { observed: order, lists, parents: fresh, publishing: true })
         item = { ...next, location: next.location ?? previous?.location ?? null,
           conversation: next.conversation && { ...next.conversation, gone: false } }
         if (!restore && !failed && !ambiguous) evidence.remember(task, order)

@@ -165,8 +165,8 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
         note: '结果超出工具回执长度，仅展示部分任务和简要字段。',
         next: '在待办页或飞书查看完整列表，使用 read_todo 按 GUID 查看详情。如有待核实分组，请在飞书确认归属。' }
       let remaining = TEXT_LIMIT - show(partial).length
-      for (const { id, title, stage } of data.tasks) {
-        const item = { id, title: title.slice(0, 240), stage }
+      for (const { id, title, stage, statusDelayed } of data.tasks) {
+        const item = { id, title: title.slice(0, 240), stage, ...(statusDelayed ? { statusDelayed } : {}) }
         remaining -= show(item).length + 1
         if (remaining < 0) break
         tasks.push(item)
@@ -180,7 +180,7 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const access = assertCurrent()
       const text = show({ ...data, writeAccess: access })
       if (text.length <= TEXT_LIMIT) return text
-      const partial = { id: data.id, title: data.title.slice(0, 1000), stage: data.stage, guide: data.guide.slice(0, 4000),
+      const partial = { id: data.id, title: data.title.slice(0, 1000), stage: data.stage, ...(data.statusDelayed ? { statusDelayed: true } : {}), guide: data.guide.slice(0, 4000),
         description: '', note: '结果超出工具回执长度，仅显示部分详情。', next: '在飞书查看完整正文、评论和子项。', writeAccess: access }
       let low = 0, high = Math.min(data.description.length, TEXT_LIMIT)
       while (low < high) {

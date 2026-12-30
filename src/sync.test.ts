@@ -322,3 +322,147 @@ it('未完成先读全，最近完成失败只保留该视图的旧时间，冷�
   expect(m.calls.slice(before).every(c => c.params.completed === true)).toBe(true)
   expect((await snapshot(m, 'done')).syncedAt).toBeGreaterThan(first!)
 })
+
+it.each([
+  ['', '待领取'], ['原会话｜c1', '进行中'], ['[待验收] 原会话｜c1', '待验收']
+])('同步缺少详情时保留上次状态 %s → %s，恢复后接受新归属和解除关联', async (session, stage) => {
+  const m = setup({ listing: 'empty-fields', task: { version: '1', session } })
+  const advance = clock(m)
+  await sync(m)
+  expect((await snapshot(m)).rows[0]).toMatchObject({ stage, verified: true })
+  Object.assign(m.fixture().get(T)!, { version: '2', title: '新版标题' })
+  m.inspect.beforeGet = () => { throw new Error('network timeout') }
+  for (const minutes of [15, 60]) {
+    advance(minutes)
+    await sync(m)
+    const before = m.calls.length
+    const row = (await snapshot(m)).rows[0]!
+    expect(m.calls).toHaveLength(before)
+    expect(row).toMatchObject({ stage, title: '新版标题', statusDelayed: true, verified: false, claimExact: false })
+    expect(row.conversation?.id).toBe(session ? 'c1' : undefined)
+    const tasks = (await m.call('list_todos', { all: true })).tasks
+    expect(tasks[0]).toMatchObject({ stage, sessionKnown: false, statusDelayed: true })
+  }
+  m.inspect.beforeGet = () => {}
+  Object.assign(m.fixture().get(T)!, { session: '另一会话｜c2', version: '3' })
+  if (!session) {
+    const before = count(m, 'task tasks patch')
+    await expect(m.call('claim_todo', { task: T, confirmed: true, confirm_field: true })).rejects.toThrow()
+    expect(count(m, 'task tasks patch')).toBe(before)
+  }
+  const before = count(m, list)
+  const preview = await m.page<{ row: Board['rows'][number] }>('inbox_detail', { task: T })
+  expect(preview.row.conversation?.id).toBe('c2')
+  const current = (await snapshot(m)).rows[0]!
+  expect(current.statusDelayed).toBeFalsy()
+  expect(current.conversation?.id).toBe('c2')
+  expect(count(m, list)).toBe(before)
+  Object.assign(m.fixture().get(T)!, { session: '', version: '4' })
+  advance(15)
+  await sync(m)
+  expect((await snapshot(m)).rows[0]).toMatchObject({ stage: '待领取', conversation: null, verified: true })
+})
+
+it('同步缺少成员和字段读取失败时沿用状态，新任务不猜测，单条重读可恢复', async () => {
+  const m = setup({ listing: 'empty-fields', task: { version: '1' } })
+  m.fixture().get(T)!.field = false
+  await sync(m)
+  const advance = clock(m)
+  m.fixture().set(OTHER, makeTask({ version: '2', field: false }))
+  m.fixture().get(T)!.version = '2'
+  m.inspect.detail = ({ members: _, ...row }) => row
+  advance(15)
+  await sync(m)
+  const stale = (await snapshot(m)).rows
+  expect(stale.find(r => r.guid === T)).toMatchObject({ stage: '待领取', statusDelayed: true })
+  expect(stale.find(r => r.guid === OTHER)).toMatchObject({ stage: '待核实' })
+  expect(await m.call('read_todo', { task: T })).toMatchObject({ stage: '待领取', statusDelayed: true, sessionKnown: false })
+  m.inspect.detail = row => row
+  m.limits.push({ cmd: 'task custom_fields list', remaining: 1, error: new Error('network timeout') })
+  advance(15)
+  await sync(m)
+  expect((await snapshot(m)).rows.find(r => r.guid === T)).toMatchObject({ stage: '待领取', statusDelayed: true })
+  const before = count(m, list)
+  await m.page('detail', { task: T })
+  expect((await snapshot(m)).rows.find(r => r.guid === T)?.statusDelayed).toBeFalsy()
+  expect(count(m, list)).toBe(before)
+})
+
+it('同步缺少详情时不沿用已撤权任务的会话，已完成的任务退出未完成列表', async () => {
+  const m = setup({ listing: 'empty-fields', task: { version: '1', session: '原会话｜c1' } })
+  const advance = clock(m)
+  await sync(m)
+  m.fixture().get(T)!.version = '2'
+  m.inspect.beforeGet = () => { throw new Error('403 Forbidden') }
+  advance(15)
+  await sync(m)
+  expect((await snapshot(m)).rows[0]).toMatchObject({ stage: '待核实', conversation: null })
+  m.inspect.beforeGet = () => {}
+  advance(15)
+  await sync(m)
+  Object.assign(m.fixture().get(T)!, { version: '3', completedAt: Date.now() })
+  advance(15)
+  await sync(m)
+  expect((await snapshot(m)).rows).toHaveLength(0)
+  expect((await snapshot(m, 'done')).rows[0]).toMatchObject({ stage: '已完成', conversation: { id: 'c1' } })
+  m.fixture().get(T)!.version = '4'
+  m.inspect.beforeGet = () => { throw new Error('network timeout') }
+  advance(15)
+  await sync(m)
+  expect((await snapshot(m, 'done')).rows[0]).toMatchObject({ stage: '已完成', conversation: { id: 'c1' }, statusDelayed: true })
+})
+
+it('同步缺少详情时以最新预览为准，不回到旧会话，已确认的解除也不会被旧数据覆盖', async () => {
+  const m = setup({ listing: 'section', task: { version: '1', session: '旧会话｜c1' } })
+  const advance = clock(m)
+  await sync(m)
+  const item = m.fixture().get(T)!
+  Object.assign(item, { version: '2', session: '接手｜c2' })
+  await m.page('inbox_detail', { task: T })
+  m.inspect.beforeGet = () => { throw new Error('network timeout') }
+  advance(15)
+  await sync(m)
+  expect((await snapshot(m)).rows[0]).toMatchObject({ stage: '进行中', conversation: { id: 'c2' }, statusDelayed: true })
+  m.inspect.beforeGet = () => {}
+  Object.assign(item, { version: '3', session: '' })
+  await m.page('inbox_detail', { task: T })
+  m.inspect.beforeGet = () => { throw new Error('network timeout') }
+  advance(15)
+  await sync(m)
+  expect((await snapshot(m)).rows[0]).toMatchObject({ stage: '待领取', conversation: null, statusDelayed: true })
+})
+
+it('同步缺少详情时，已提交的本地验收记录优先于旧列表，待定写入仍禁止领取', async () => {
+  const m = setup({ listing: 'empty-fields', task: { version: '1' } })
+  const advance = clock(m)
+  await sync(m)
+  const args = { task: T, confirmed: true }
+  await m.call('claim_todo', { ...args, confirm_field: true })
+  await m.call('submit_todo', { ...args, summary: '验收' })
+  m.inspect.beforeGet = () => { throw new Error('network timeout') }
+  m.fixture().get(T)!.version = '2'
+  advance(15)
+  await sync(m)
+  expect((await snapshot(m)).rows[0]).toMatchObject({ stage: '待验收', statusDelayed: true, conversation: { id: 'c1' } })
+  const pending = setup({ listing: 'empty-fields', task: { version: '1' } })
+  await sync(pending)
+  pending.local.set(prefix + 'bind-write:' + T, 'c2')
+  pending.fixture().get(T)!.version = '2'
+  pending.inspect.beforeGet = () => { throw new Error('network timeout') }
+  advance(15)
+  await sync(pending)
+  expect((await snapshot(pending)).rows[0]).toMatchObject({ stage: '待核实', pending: true, verified: false })
+})
+
+it('同步缺少详情时不能复用上个访问范围的状态', async () => {
+  const m = setup({ listing: 'section', task: { version: '1', session: '原会话｜c1' } })
+  const advance = clock(m)
+  await sync(m)
+  const draft = m.local.get('v4:account:fixture') as Account
+  draft.lists[1]!.hidden = true
+  m.inspect.beforeGet = () => { throw new Error('network timeout') }
+  await m.page('save_settings', { draft })
+  advance(15)
+  await sync(m)
+  expect((await snapshot(m)).rows[0]).toMatchObject({ stage: '待核实', conversation: null })
+})

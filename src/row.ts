@@ -28,6 +28,7 @@ export type Row = {
   parentContext?: { guid: string; title: string; url: string | null; location: Membership }
   ignoreRoot?: string; ignoreUndo?: string; parentIgnored?: boolean; version?: string | null
   statusReason?: string
+  statusDelayed?: boolean
   prepareField?: boolean
   ignoreOnly?: boolean
   release?: { holder: string; version: string }

@@ -348,6 +348,45 @@ it('浏览页仅手动刷新续读，首批能操作，完成后才显示总数'
   expect(root.textContent).not.toContain('待核实')
   expect(new Set(batches).size).toBe(2)
 })
+it('同步缺少详情时仅在任务状态旁提示，仍可领取和忽略，打开预览只重读当前任务', async () => {
+  const m = setup({ listing: 'empty-fields', task: { version: '1' } })
+  await m.plugin.schedule('sync')
+  m.fixture().get(T)!.version = '2'
+  m.inspect.beforeGet = () => { throw new Error('network timeout') }
+  await m.page('list', { client: true, refresh: true })
+  const root = await mount((method, args) => m.page(method, args))
+  await settled(root)
+  const list = await area(root, 'inbox-list')
+  expect(list.textContent).toContain('待领取')
+  expect(list.textContent).toContain('领取忽略')
+  expect(root.textContent).not.toMatch(/条任务状态未更新|查看状态|任务详情未能核实/)
+  const marked = () => [...list.walk()].find(node => node.attributes.get('aria-label')?.includes('上次确认'))
+  expect(marked()).toBeDefined()
+  m.inspect.beforeGet = () => {}
+  m.fixture().get(T)!.session = '会话｜c2'
+  const before = m.calls.length
+  await press(list, '测试任务')
+  await shows(list, '打开会话')
+  expect(marked()).toBeUndefined()
+  expect(m.calls.slice(before).map(c => c.cmd)).toEqual(['task tasks get'])
+})
+
+it('同步缺少详情时仍根据本机会话显示等你回复，不需要先重查清单', async () => {
+  const m = setup({ listing: 'section', task: { version: '1', session: '原会话｜c1' } })
+  await m.plugin.schedule('sync')
+  m.fixture().get(T)!.version = '2'
+  m.inspect.beforeGet = () => { throw new Error('network timeout') }
+  await m.page('list', { client: true, refresh: true })
+  m.chats.get('c1')!.state = 'waiting'
+  const calls = m.calls.length
+  const root = await mount((method, args) => m.page(method, args))
+  await shows(root, '等你回复')
+  expect(root.textContent).not.toMatch(/条任务状态未更新|领取忽略/)
+  await press(root, '打开会话')
+  await shows(root, '请点系统通知')
+  expect(m.calls).toHaveLength(calls)
+})
+
 it('单条详情失败时在原行显示原因和重试操作', async () => {
   const made = setup({ listing: 'section' })
   made.detailFieldsOmitted.add(T)
@@ -356,7 +395,8 @@ it('单条详情失败时在原行显示原因和重试操作', async () => {
     if (method === 'detail') throw new Error('403 无读取权限')
     return made.page(method, args)
   })
-  await shows(root, '状态未更新')
+  await shows(root, '待同步')
+  expect(root.textContent).not.toContain('条任务状态未更新')
   expect(root.textContent).toContain('上次同步 ')
   await press(root, '查看状态')
   await shows(root, '403 无读取权限')

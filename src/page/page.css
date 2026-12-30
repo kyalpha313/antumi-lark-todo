@@ -103,6 +103,7 @@ svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; s
 .meta, .reader header { flex-wrap: wrap; }
 .meta { font-size: 12px; gap: 3px 10px; color: var(--inbox-muted); min-height: 24px; }
 .meta svg, .heading svg { width: 14px; height: 14px; }
+.status-delayed { display: inline-flex; color: var(--inbox-warn); }
 .stage { font-weight: 550; white-space: nowrap; }
 .stage[data-stage="进行中"], .stage[data-stage="待验收"] { color: var(--inbox-blue); }
 .stage[data-stage="已完成"] { color: var(--inbox-green); }
