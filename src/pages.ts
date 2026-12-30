@@ -1,5 +1,5 @@
 import { pushPageBadge } from './page-badge.js'
-import { PluginError, type PluginPages, type PluginPageContext } from '@antumi/plugin-sdk'
+import { PluginError, PluginHostError, type PluginPages, type PluginPageContext } from '@antumi/plugin-sdk'
 import { agentCatalog } from './agents.js'
 import { BudgetError, withBudget } from './budget.js'
 import { assertView, boardRead, boardSnapshot, familyRead, familySnapshot, invalidateViews, listError, VIEW_CHANGED } from './reads.js'
@@ -13,7 +13,7 @@ import { generationKey, viewEvidence, viewScope } from './view-evidence.js'
 import { pauseIfUnauthorized, revoke, syncActive, syncInfo } from './sync.js'
 import { authFailure, RevokedList } from './list-batch.js'
 import { guidOf, limited } from './todos.js'
-import { point, problem, taskIds, work } from './work.js'
+import { problem, taskIds, work } from './work.js'
 import { profileByName, profileCatalog, profileGuard, verifyProfileSelection, type ProfileReader } from './profiles.js'
 import { accessMessage, WRITE_ACCESS } from './access.js'
 
@@ -343,12 +343,20 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
         service.restore(taskIds(args.tasks), typeof args.undo === 'string' ? args.undo : undefined), 'restore')
       return args.receipt === true ? { tasks: result.restored, skipped: result.skipped, affected: result.affected } : result.skipped ? result : null
     },
-    async open(params, context) {
+    open: (params, context) => readTask(params, context, async () => {
       const id = field(values(params), 'conversation')
-      const { conversation } = await context.host.call('conversations.get', { id })
-      await point(context, id, conversation.title)
-      return null
-    },
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))
+        throw new PluginError('会话标识无效，请刷新任务后重试。')
+      try {
+        const { conversation } = await context.host.call('conversations.get', { id })
+        if (conversation.id !== id) throw new PluginError('会话关联已变化，请刷新后重试。')
+        return { id }
+      } catch (error) {
+        // The host also reports not-found for conversations hidden from plugins.
+        if (error instanceof PluginHostError && error.code === 'not-found') return { unavailable: true }
+        throw error
+      }
+    }),
     async confirm_session(params, context) {
       const args = values(params)
       if (args.confirm !== true) throw new PluginError('请确认关联字段的可见范围')

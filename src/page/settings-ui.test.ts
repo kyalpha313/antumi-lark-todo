@@ -372,18 +372,25 @@ it('同步缺少详情时仅在任务状态旁提示，仍可领取和忽略，�
 })
 
 it('同步缺少详情时仍根据本机会话显示等你回复，不需要先重查清单', async () => {
-  const m = setup({ listing: 'section', task: { version: '1', session: '原会话｜c1' } })
+  const id = '78ac1234-1234-4d11-8000-123456789abc'
+  const m = setup({ chats: [id], listing: 'section', task: { version: '1', session: '原会话｜' + id } })
   await m.plugin.schedule('sync')
   m.fixture().get(T)!.version = '2'
   m.inspect.beforeGet = () => { throw new Error('network timeout') }
   await m.page('list', { client: true, refresh: true })
-  m.chats.get('c1')!.state = 'waiting'
+  m.chats.get(id)!.state = 'waiting'
   const calls = m.calls.length
   const root = await mount((method, args) => m.page(method, args))
   await shows(root, '等你回复')
   expect(root.textContent).not.toMatch(/条任务状态未更新|领取忽略/)
-  await press(root, '打开会话')
-  await shows(root, '请点系统通知')
+  const host = await connect.mock.results.at(-1)!.value
+  const go = await getButton(root, '打开会话')
+  for (let i = 0; i < 12; i++) go.click()
+  await shows(root, '复制链接')
+  go.click()
+  expect(host.open).toHaveBeenCalledExactlyOnceWith('https://antumi.top/open/?lk_jump_to_browser=true#' + id)
+  expect(m.plugin.calls.filter(c => c.method === 'notify')).toHaveLength(0)
+  expect(root.textContent).not.toContain('系统通知')
   expect(m.calls).toHaveLength(calls)
 })
 
@@ -1068,4 +1075,114 @@ it('手改冲突只提示如何调整，不弹窗、不提供同步按钮', asyn
   await shows(root, '打开会话')
   expect(root.textContent.match(/请去掉/g)).toHaveLength(1)
   expect(root.textContent).not.toContain('同步标题')
+})
+
+it.each(['open', 'done'])('会话链接在预览中使用准确的会话 ID，打不开时保留复制入口（%s）', async mode => {
+  const id = '234bad22-0000-4000-8000-000000000002'
+  const m = setup({ chats: [id], listing: 'complete', task: { session: '同名会话｜' + id, completedAt: mode === 'done' ? Date.now() - 5000 : null } })
+  await m.plugin.schedule('sync')
+  const root = await mount(m.page, { mode })
+  const host = await connect.mock.results.at(-1)!.value
+  host.open.mockImplementation(() => { throw new Error('no browser') })
+  await press(await area(root, 'inbox-list'), '测试任务')
+  const panel = await area(root, 'reader-side')
+  await press(panel, '打开会话')
+  await shows(root, '复制链接')
+  expect(host.open).toHaveBeenCalledExactlyOnceWith('https://antumi.top/open/?lk_jump_to_browser=true#' + id)
+  expect(root.textContent).not.toMatch(/no browser|发送通知/)
+  expect(m.plugin.calls.some(c => c.method === 'notify')).toBe(false)
+})
+
+it('会话链接读取期间再次点同一入口只请求一次，切换档案不打开旧会话', async () => {
+  const id = '42bf3919-9cc5-4187-868b-b90b249041da'
+  const m = setup({ chats: [id], listing: 'complete', task: { session: '会话｜' + id } })
+  await m.plugin.schedule('sync')
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let reads = 0
+  const root = await mount(async (method, args) => {
+    if (method === 'open') { reads++; await gate }
+    return m.page(method, args)
+  })
+  const host = await connect.mock.results.at(-1)!.value
+  try {
+    const go = await getButton(root, '打开会话')
+    go.click()
+    go.click()
+    expect(reads).toBe(1)
+    m.local.set('v4:active', 'another')
+  } finally { release() }
+  await settled(root)
+  expect(host.open).not.toHaveBeenCalled()
+  expect(root.textContent).not.toContain('复制链接')
+})
+
+it('会话链接优先使用领取回执里的会话，复制成功时给出反馈', async () => {
+  const id = '9119c8e5-c7f5-4bdb-8a9d-706caf772007'
+  const m = setup({ chats: [id], listing: 'complete' })
+  const board = await m.page<Board>('list')
+  const row = board.rows[0]!
+  row.claimFeedback = { kind: 'linked', stage: '已关联', message: '领取成功', conversation: id, version: (row.claimVersion ?? 0) + 1 }
+  const writeText = vi.fn(async (_value: string) => {})
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const root = await mount((method, args) => method === 'list' ? Promise.resolve(board) : m.page(method, args))
+  await press(root, '打开会话')
+  await press(root, '复制链接')
+  await shows(root, '会话链接已复制')
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('https://antumi.top/open/?lk_jump_to_browser=true#' + id)
+})
+
+it.each([true, false])('会话链接区分宿主找不到目标与临时故障，不打开链接或更改关联（不可见 %s）', async missing => {
+  const id = '234bad22-0000-4000-8000-000000000003'
+  const session = '已关联｜' + id
+  const m = setup({ chats: [id], listing: 'complete', task: { session } })
+  await m.plugin.schedule('sync')
+  const root = await mount(async (method, args) => {
+    if (!missing && method === 'open') throw new Error('模拟超时')
+    return m.page(method, args)
+  })
+  await shows(root, '打开会话')
+  if (missing) m.chats.delete(id)
+  const calls = m.calls.length
+  await press(root, '打开会话')
+  if (missing) {
+    await shows(root, '当前主机找不到此会话，或插件无权查看')
+    await press(root, '如何处理')
+    await shows(root, '确认原会话已删除')
+    expect(root.textContent).toContain('核实关联')
+    await press(root, '知道了')
+  } else {
+    await shows(root, '无法访问关联会话')
+    expect(root.textContent).not.toMatch(/已删除|如何处理|清空/)
+  }
+  expect((await connect.mock.results.at(-1)!.value).open).not.toHaveBeenCalled()
+  expect(m.plugin.calls.some(c => c.method === 'notify')).toBe(false)
+  expect(m.fixture().get(T)?.session).toBe(session)
+  expect(m.calls).toHaveLength(calls)
+})
+
+it.each([false, true])('重绘预览时焦点留在主任务的会话入口（主子共用会话 %s）', async shared => {
+  const parent = '234bad22-0000-4000-8000-000000000011'
+  const child = shared ? parent : '234bad22-0000-4000-8000-000000000012'
+  const m = setup({ listing: 'complete', chats: [parent, child], task: { session: '同名｜' + parent } })
+  m.fixture().set(CHILD, makeTask({ parent: T, title: '合成子项', session: '同名｜' + child }))
+  await m.plugin.schedule('sync')
+  const root = await mount(m.page)
+  await press(await area(root, 'inbox-list'), '测试任务')
+  const panel = await area(root, 'reader-side')
+  const footer = () => find(panel, node => node.tag === 'footer')
+  await shows(panel, '合成子项')
+  const childRow = await find(panel, node => node.className === 'reader-child')
+  await shows(childRow, '打开会话')
+  const before = await getButton(await footer(), '打开会话')
+  before.focus()
+  // Programmatic click repaints the reader without moving keyboard focus.
+  await press(panel, '任务说明')
+  const after = await getButton(await footer(), '打开会话')
+  expect(after === before).toBe(false)
+  expect(focused() === after).toBe(true)
+  focused().click()
+  await shows(root, '复制链接')
+  const host = await connect.mock.results.at(-1)!.value
+  expect(host.open).toHaveBeenCalledExactlyOnceWith('https://antumi.top/open/?lk_jump_to_browser=true#' + parent)
 })
