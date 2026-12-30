@@ -146,7 +146,7 @@ function audit(context: Context, account: Account, api: Api, allowance = Infinit
   return { catalog, owner, surface, exact, resolve, branch, requests: () => requests, persisted: () => persisted }
 }
 
-export async function associationInventory(context: Context, account: Account, api: Api, known: Iterable<string>, mode: 'foreground' | 'page' | 'tool') {
+export async function associationInventory(context: Context, account: Account, api: Api, known: Iterable<string>, mode: 'foreground' | 'page' | 'tool' | 'schedule') {
   const probe = audit(context, account, api, mode === 'foreground' ? 18 : Infinity)
   try {
     const ids = await probe.catalog()
@@ -154,7 +154,7 @@ export async function associationInventory(context: Context, account: Account, a
     const cutoff = Date.now() - 7 * DAY
     return await probe.resolve(ids, tasks, known, { old: (at) => at !== null && at <= cutoff, cacheKey: digest(ids) })
   } catch (error) {
-    if (!(error instanceof BudgetError)) throw error
+    if (mode === 'schedule' || !(error instanceof BudgetError)) throw error
     if (probe.persisted()) insufficient('已保留本轮可按版本复用的详情，可再次同步继续核验。')
     if (mode !== 'tool') insufficient('本次页面时限内无法核实完整范围。请在原会话中用 sync_todo_title 核验。')
     return insufficient('会话工具时限内无法核实完整范围，本轮没有可按版本复用的新进度。原样重试可能重复同样的读取。请在飞书人工核对关联，并在 Antumi 手动调整会话标题。')

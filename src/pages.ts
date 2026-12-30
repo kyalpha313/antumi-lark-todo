@@ -159,7 +159,7 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const local = storage(context)
       const ns = scope(account.profile)
       const dataVersion = JSON.stringify([signature, mode, account.revision, local.get(generationKey(account.profile)),
-        local.get(ns + 'view-order'), local.get(ns + 'sync'), info])
+        local.get(ns + 'view-order'), local.get(ns + 'sync'), local.get(ns + 'title-revision'), info])
       if (client && args.snapshot === true && args.ifVersion === dataVersion) {
         await validateRead(context, account, signature)
         return null

@@ -192,6 +192,36 @@ export function createTools(lark: Lark = runLark, legacy: LegacyReader = readLeg
     },
     claim_todo: (args: Args, context: Context) => change(args, context, (service, id, task) => service.claim(task, id, args.confirm_field === true, args.retry_binding === true), 'append'),
     append_todos: (args: Args, context: Context) => change(args, context, (service, id, task) => service.claim(task, id, args.confirm_field === true, args.retry_binding === true), 'append'),
+    async resume_todo(args: Args, original: Context) {
+      const guid = guidOf(field(args, 'task'))
+      const id = requiredId(original)
+      const context = withBudget(original, 49_500)
+      const account = await accountFor(context)
+      const check = mutationGuard(context, account)
+      const signature = viewScope(context, account)
+      const execute = args.confirmed === true
+      if (execute !== (args.token !== undefined)) throw new PluginError('请先预览续接，再经用户确认后提供 token 和 confirmed=true')
+      return serial(context, scope(account.profile), () => serial(context, conversationKey(id), async () => {
+        await check?.()
+        const service = work(context, account, lark, transport, check)
+        let transferred = false
+        try {
+          const result = await service.resume(guid, id, execute ? field(args, 'token') : undefined)
+          if (!execute) return show(result)
+          transferred = true
+          const titleProblem = await service.syncTitle(id, false, 'tool')
+          return show({ ...result, titleProblem: titleProblem ?? null })
+        } catch (error) {
+          pauseIfUnauthorized(context, account, signature, error)
+          throw error
+        } finally {
+          if (execute) {
+            invalidateViews(context, account.profile)
+            await service.publishChanges([guid], !transferred)
+          }
+        }
+      }))
+    },
     async sync_todo_title(args: Args, context: Context) {
       if (args.confirmed !== true) throw new PluginError('请先取得用户对同步会话标题的授权')
       const id = requiredId(context)

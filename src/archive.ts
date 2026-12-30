@@ -1,5 +1,6 @@
 import { pushPageBadge } from './page-badge.js'
 import { PluginHostError, type PluginSchedules } from '@antumi/plugin-sdk'
+import { recoverTitles } from './title-recovery.js'
 import { syncActive } from './sync.js'
 import { isLimit, regulatedLark, type Transport } from './rate.js'
 import { invalidateViews } from './reads.js'
@@ -15,7 +16,11 @@ import { profileGuard, type ProfileReader } from './profiles.js'
 export function createSchedules(lark: Lark = runLark, transport: Transport = regulatedLark, profiles?: ProfileReader): PluginSchedules {
   return {
     async sync(original) {
-      await syncActive(withBudget(original, 45_000), lark, transport, profiles).finally(() => pushPageBadge(original))
+      const context = withBudget(original, 45_000)
+      try {
+        await syncActive(context, lark, transport, profiles)
+        await recoverTitles(context, lark, transport, profiles)
+      } finally { await pushPageBadge(original) }
     },
     async archive(original) {
       const context = withBudget(original, 46_000)
