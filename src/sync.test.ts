@@ -70,7 +70,10 @@ it('工具领取、编辑、移动、验收、完成均局部更新，同一档�
 it('保存即关闭，首次同步跨三批以上且每批续期。旧分页不覆盖中途领取、忽略', async () => {
   const m = setup({ first: null, listing: 'complete', pageSize: 1 })
   const advance = clock(m)
-  const draft = await m.page<Account>('refresh_lists', { profile: 'fixture' })
+  const firstPage = await m.page<Account>('refresh_lists', { profile: 'fixture' })
+  expect(firstPage.lists).toHaveLength(0)
+  await sync(m)
+  const draft = await m.page<Account>('refresh_lists', { profile: 'fixture', poll: true, revision: firstPage.revision })
   draft.lists[0]!.path = '/work/a'
   m.fixture().set(CHILD, makeTask({ title: '忽略此项' }))
   for (let i = 0; i < 56; i++) m.fixture().set(id(i), makeTask())
@@ -162,6 +165,7 @@ it('单条详情无权不影响时间和总数，稳定版本不反复补读', a
   expect(first.syncedAt).toBeTruthy()
   advance(15)
   await refresh(m)
+  await sync(m)
   expect(count(m, detail)).toBe(3)
   expect((await snapshot(m)).syncedAt).toBeGreaterThan(first.syncedAt!)
 })

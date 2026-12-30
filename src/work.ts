@@ -835,7 +835,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const resolved = await enrich(inWindow, observed, (task) => needsDetail(task, sessionField) || Boolean(hasConflict(task)), { reuseVersion: !!managed || !refresh, slice, batch: (tasks) => report(() => tasks) })
     if (slice.paused && !resolved.warning) return pause(resolved.tasks)
     // Group catalog work follows the first visible page and preserves user mappings.
-    const catalog = resolved.warning ? { lists, problem: undefined, failed: new Set<string>() } : await readCatalog(context, account, api, resolved.tasks, refresh, slice)
+    const catalog = resolved.warning ? { lists, problem: undefined, failed: new Set<string>() } : await readCatalog(context, account, api, resolved.tasks, refresh && !managed, slice)
     if (slice.paused && !resolved.warning && !catalog.problem) return pause(resolved.tasks)
     let tasks = resolved.tasks
     let partial = mode === 'done' && tasks.some((task) => !task.completionKnown)
@@ -2312,6 +2312,21 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     if (prefs.prefix !== true) return
     const recorded = new Set(local.keys(namespace + 'link:'))
     for (const row of rows) {
+      // Newly observed links from a completed background page are lookup hints only.
+      // A later title pass reads each task by ID before changing a conversation.
+      const id = row.claimOwner
+      if (id && !row.ignored && !row.statusDelayed && sessionField) {
+        const chat = local.get(conversationKey(id)) as ConversationState | undefined
+        if (chat?.profile === profile) {
+          const key = observedPrefix + encodeURIComponent(id) + ':' + row.guid
+          if (!local.get(key)) local.set(key, { id, field: sessionField, guid: row.guid })
+          const claims = titleClaims(id)
+          const history = local.get(historyKey(id)) as TitleHistory | undefined
+          // Previously a successful check could leave suspension text in a completed name.
+          const stacked = row.completedAt && history && /^\[(?:待同步|已完成)(?: \d+\/\d+)?\]\s*\[挂起\]/u.test(history.observed)
+          if (stacked || claims && claims[row.guid] !== row.completedAt) markTitle(id)
+        }
+      }
       if (!recorded.has(linkKey(profile, row.guid))) continue
       const linked = local.get(linkKey(profile, row.guid)) as Link | undefined
       if (!linked || linked.stage === '已释放' || row.ignored) continue
@@ -2332,6 +2347,10 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       return (!id || record.id === id) && record.field === sessionField
     }).map((key) => key.slice(key.lastIndexOf(':') + 1))
     return [...new Set([...linked, ...seen])]
+  }
+  function titleIds(id: string) {
+    const flags = (local.get(ignoreKey) ?? {}) as Record<string, IgnoreEntry>
+    return associationIds(id).filter(guid => !flags[guid] && (local.get(linkKey(profile, guid)) as Link | undefined)?.stage !== '已释放')
   }
   async function recoverLink(task: Task, id: string) {
     await checkCurrent()
@@ -2376,13 +2395,12 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       const state = local.get(conversationKey(id)) as ConversationState | undefined
       if (!state || state.profile !== profile) return '请先核实会话关联的账号'
       const flags = await ignored()
-      const known = associationIds(id)
       const recordFor = async (task: Task) => {
         const linkRecord = await link(task.guid)
         const record = linkRecord?.id === id ? linkRecord : undefined
         return { task, record, stage: base(task, null, false, record).stage }
       }
-      const early = known.filter((guid) => !flags[guid] && (local.get(linkKey(profile, guid)) as Link | undefined)?.stage !== '已释放')
+      const early = titleIds(id)
       const rotation = namespace + 'title-check-offset:' + id
       const toVerify = early.filter((guid) => !fresh.has(guid))
       const offset = Number(local.get(rotation) ?? 0) % Math.max(1, toVerify.length)
@@ -2398,14 +2416,18 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
           return null
         }
         const task = live ?? recall(await api.get(guid))
+        if (!task.completionKnown || sessionEvidence(task, sessionField) === undefined) {
+          unverified = true
+          return null
+        }
         rememberTitle(task)
         return owner(task) === id ? recordFor(task) : null
       })).filter((item) => item !== null)
       let uncertainty = unverified ? '部分关联待同步，未更新精确计数。后台会自动重试。' : undefined
       if (uncertainty) local.set(titleNoticeKey(id), uncertainty)
-      if (explicit || !appending && actual.every(({ stage }) => stage === '已完成')) {
+      if (explicit) {
         try {
-          const inventory = verified ?? await associationInventory(context, account, api, associationIds(), mode)
+          const inventory = verified ?? await associationInventory(context, account, api, early)
           actual = await Promise.all((inventory.get(id) ?? []).filter((task) => !flags[task.guid]).map((task) => {
             recall(task); rememberTitle(task)
             return recordFor(task)
@@ -2421,23 +2443,30 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       const { conversation } = await host.call('conversations.get', { id })
       if (conversation.archived) return '原会话已归档。可恢复原会话，或在续接会话中用 resume_todo 预览并确认接手。'
       await checkCurrent()
+      // A read failure is not a business transition. Preserve the last trustworthy name.
+      if (uncertainty) return uncertainty
       const possibleBodies = actual.map(({ task, record }) => titleBody(task, record?.list))
       if (state.theme && actual.length !== 1) possibleBodies.push(state.theme)
       const history = observeTitle(id, conversation.title, possibleBodies)
-      let phase = uncertainty ? '[待同步] ' : ''
+      let phase = ''
       let body = conversation.title.slice(history.prefix.length)
-      if (!uncertainty && actual.length === 1) {
+      if (actual.length === 1) {
         const { task, stage, record } = actual[0]!
         phase = `[${stage}] `
         body = titleBody(task, record?.list)
-      } else if (!uncertainty && actual.length > 1) {
+      } else if (actual.length > 1) {
         const done = actual.filter(({ stage }) => stage === '已完成').length
         const stage = actual.some(({ stage }) => stage === '待验收') ? '待验收' : done === actual.length ? '已完成' : '进行中'
         phase = `[${stage} ${done}/${actual.length}] `
         body = state.theme ?? body
       }
       saveTitleHistory(id, history)
-      const manual = history.manual
+      let manual = history.manual
+      if (manual !== undefined && phase.startsWith('[已完成')) {
+        // Older versions saved a leading suspension marker as part of the edited body.
+        const cleaned = manual.replace(/^(?:\[(?:挂起|待同步)\]\s*)+/u, '')
+        if (cleaned !== manual) manual = cleaned.trim() ? cleaned : undefined
+      }
       const proposed = phase + (manual ?? body)
       if (manual !== undefined && (proposed.length > 200 || (phase && titlePrefix(manual)) || proposed.trim() !== proposed)) {
         const message = proposed.length > 200 ? '已保留手动会话名。请缩短名称，含进度标记最多 200 字符。'
@@ -2460,14 +2489,13 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         await verifyWrite(checkCurrent)
         saveTitleHistory(id, { observed: title, prefix: phase, ...(manual === undefined ? {} : { manual }) })
       }
-      if (!uncertainty) {
-        local.set(namespace + 'title-claims:' + id, Object.fromEntries(actual.map(({ task }) => [task.guid, task.completedAt])))
-        local.delete(titleNoticeKey(id))
-        local.delete(retryKey(id))
-      }
-      return uncertainty
+      local.set(namespace + 'title-claims:' + id, Object.fromEntries(actual.map(({ task }) => [task.guid, task.completedAt])))
+      local.delete(titleNoticeKey(id))
+      local.delete(retryKey(id))
     } catch (error) {
-      const message = `任务状态已更新，会话改名待核实：${problem(error)}。后台会自动重试。`
+      const message = error instanceof PluginHostError
+        ? '任务操作结果已保留。' + problem(error) + '。后台会自动核对会话名。'
+        : '已保留任务操作结果。暂时无法更新会话名，后台会自动重试。'
       local.set(titleNoticeKey(id), message)
       return message
     }
@@ -2559,7 +2587,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   }
 
   return { api, publishChanges, checkCurrent, owner, link, board, detail, inboxDetail, inboxComments, inboxFamily, previewFamily, summaries, readThrough, childRows, candidates, read, ignore, restore, preview, claimPage, claimStatus, claimFeedback, viewFeedback, syncTaskTitle, retryStart, clearPageConflict, confirmReleased, abandonCreation, claim, resume, transition, edit, moveTool,
-    backfill, authorizeNumbers, associationIds, observeProgress, fieldSetup, discoverSession, syncTitle, titleNotice, manualBlocked, writeComment, get, async confirmSession() {
+    backfill, authorizeNumbers, associationIds, titleIds, observeProgress, fieldSetup, discoverSession, syncTitle, titleNotice, manualBlocked, writeComment, get, async confirmSession() {
       if (!sessionField) fail('请先指定「Antumi 会话」字段')
       await checkCurrent()
       local.set(sessionConsent(), true)

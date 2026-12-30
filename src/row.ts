@@ -39,7 +39,7 @@ export type Row = {
   stage: '待核实' | '待领取' | '进行中' | '待验收' | '已完成'; verified: boolean; groupKnown: boolean; ignored: boolean; pending: boolean; startRetry?: boolean; claimFeedback?: ClaimFeedback; number: number | null
   conversation: { id: string; title: string; waiting: boolean; gone: boolean } | null
 }
-export type SyncInfo = { pending: boolean; error: boolean; failures: number; paused?: boolean; retryAt?: number; message?: string }
+export type SyncInfo = { canRefresh?: boolean; pending: boolean; error: boolean; failures: number; paused?: boolean; retryAt?: number; message?: string }
 export type Board = { dataVersion?: string; sync?: SyncInfo; nextBatch?: string; profile: string; lists: Directory[]; rows: Row[]; recent: number; zone: string; writeAccess?: WriteAccess; partial?: boolean; familyRevision?: number; syncedAt?: number; scope?: string; visibility?: string; warning?: { message: string; retryAt?: number }; stale?: { message: string; retryAt?: number } }
 export type BoardReply = Board | { profile: string; writeAccess?: WriteAccess; loadError: string }
 export type Family = { rows: Row[]; total: number; done: number; complete: boolean }
@@ -48,7 +48,7 @@ export type AgentChoice = {
   model?: string | null; capability?: 'readOnly' | 'develop'
 }
 export type AgentCatalog = { choices: AgentChoice[]; error: string }
-export type Settings = { active: string; profiles: string[]; account: Account; projects: string[]; legacy: Account | null; legacyProblem: string; preferencesProblem?: string; archiveProblem?: string; numberingProblems: { task: string; reason: string }[] }
+export type Settings = { discoveries?: { id: string; groupOf?: string }[]; active: string; profiles: string[]; account: Account; projects: string[]; legacy: Account | null; legacyProblem: string; preferencesProblem?: string; archiveProblem?: string; numberingProblems: { task: string; reason: string }[] }
 export type ClaimPreview = {
   needsList?: boolean
   inferredVersion?: string

@@ -19,15 +19,12 @@ const valueOf = (task: Task, field: string) => {
   return data && Object.hasOwn(data, 'text_value') ? data.text_value as string | null : undefined
 }
 
-function audit(context: Context, account: Account, api: Api, allowance = Infinity) {
+function audit(context: Context, account: Account, api: Api) {
   const { sessionField: field, revision } = account
   const local = storage(context)
-  let requests = 0
   let persisted = 0
-  const before = () => {
-    requireTime(context, reserve)
-    if (++requests > allowance) insufficient('前台核验已到限额。请在原会话中用 sync_todo_title 继续；无需重复完成任务')
-  }
+  let requests = 0
+  const before = () => { requireTime(context, reserve); requests++ }
   const owner = (task: Task) => holder(sessionOf(task, field))
   const assertConsistent = (prior: Task, task: Task) => {
     const left = valueOf(prior, field), right = valueOf(task, field)
@@ -146,18 +143,20 @@ function audit(context: Context, account: Account, api: Api, allowance = Infinit
   return { catalog, owner, surface, exact, resolve, branch, requests: () => requests, persisted: () => persisted }
 }
 
-export async function associationInventory(context: Context, account: Account, api: Api, known: Iterable<string>, mode: 'foreground' | 'page' | 'tool' | 'schedule') {
-  const probe = audit(context, account, api, mode === 'foreground' ? 18 : Infinity)
+export async function associationInventory(context: Context, account: Account, api: Api, known: Iterable<string>) {
+  const probe = audit(context, account, api)
   try {
-    const ids = await probe.catalog()
+    // Explicit deep checks are limited to configured lists. Automatic title
+    // updates use known task IDs. Archival still requires the full catalog.
+    const ids = account.lists.filter(list => !list.hidden && !list.missing).map(list => list.id).sort()
+    if (!ids.length || !account.sessionField) insufficient('没有可核对的清单')
     const { tasks } = await probe.surface(ids)
     const cutoff = Date.now() - 7 * DAY
     return await probe.resolve(ids, tasks, known, { old: (at) => at !== null && at <= cutoff, cacheKey: digest(ids) })
   } catch (error) {
-    if (mode === 'schedule' || !(error instanceof BudgetError)) throw error
-    if (probe.persisted()) insufficient('已保留本轮可按版本复用的详情，可再次同步继续核验。')
-    if (mode !== 'tool') insufficient('本次页面时限内无法核实完整范围。请在原会话中用 sync_todo_title 核验。')
-    return insufficient('会话工具时限内无法核实完整范围，本轮没有可按版本复用的新进度。原样重试可能重复同样的读取。请在飞书人工核对关联，并在 Antumi 手动调整会话标题。')
+    if (!(error instanceof BudgetError)) throw error
+    const progress = probe.persisted() ? '已保留本轮可按版本复用的详情。' : '本轮未能读完可见清单。'
+    return insufficient(progress + '后台将自动核对已知关联，其他变化随清单同步更新。')
   }
 }
 

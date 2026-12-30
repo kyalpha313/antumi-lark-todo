@@ -83,6 +83,11 @@ async function mount(call: (method: string, args?: Record<string, unknown>) => P
   vi.resetModules()
   const root = new Node('root')
   const events = new Map<string, () => void>()
+  root.events.set('return', () => {
+    Object.assign((globalThis as unknown as { document: object }).document, { visibilityState: 'visible' })
+    events.get('visibilitychange')?.()
+    Object.assign((globalThis as unknown as { document: object }).document, { visibilityState: undefined })
+  })
   vi.stubGlobal('HTMLButtonElement', Node)
   vi.stubGlobal('document', { createElementNS: (_: string, tag: string) => new Node(tag), createElement: (tag: string) => new Node(tag), getElementById: () => root,
     querySelector: () => [...root.walk()].find(node => node.tag === 'dialog' && node.open),
@@ -251,8 +256,10 @@ it('旧版快照补齐后仍为只读，折叠、焦点及顶层计数随刷新�
     fold.focus()
     fold.click()
   } finally { resolve() }
+  const start = made.calls.length
   await press(root, '刷新')
   await shows(root, '上次同步 ')
+  expect(made.calls.length - start).toBeLessThanOrEqual(2)
   const header = await getButton(root, '清单一1')
   expect(header.attributes.get('aria-expanded')).toBe('false')
   expect((globalThis as unknown as {document: {activeElement: Node}}).document.activeElement).toBe(header)
@@ -327,26 +334,27 @@ it('未赋值任务直接显示领取和忽略，预览无人工核实，仅关�
   expect((await getButton(root, '打开会话')).disabled).toBe(false)
   expect(made.calls.filter(c => c.cmd === 'task tasks patch')).toHaveLength(1)
 })
-it('浏览页仅手动刷新续读，首批能操作，完成后才显示总数', async () => {
+async function background(root: Node, made: ReturnType<typeof setup>) {
+  await settled(root)
+  await made.plugin.schedule('sync')
+  root.events.get('return')!()
+}
+
+it('手动刷新只读两次，后台分页期间可操作，完成后才显示总数', { timeout: 12000 }, async () => {
   const made = setup({ listing: 'section', pageSize: 50 })
   for (let i = 1; i < 40; i++) made.fixture().set('77777777-2222-4333-8444-' + String(i).padStart(12, '0'), makeTask())
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
-  const batches: unknown[] = []
-  const root = await mount(async (method, args) => {
-    if (method === 'list' && args?.nextBatch) { batches.push(args.nextBatch); await gate }
-    return made.page(method, args)
-  })
+  const root = await mount((method, args) => made.page(method, args))
   await press(root, '立即刷新')
-  try {
-    await shows(root, '正在首次同步')
-    await shows(root, '清单一—')
-    expect((await getButton(root, '领取')).disabled).toBe(false)
-  } finally { release() }
+  await shows(root, '正在首次同步')
+  expect(made.calls.length).toBeLessThanOrEqual(2)
+  await background(root, made)
+  expect((await getButton(root, '领取')).disabled).toBe(false)
+  expect(root.textContent).toContain('清单一—')
+  await background(root, made)
+  await background(root, made)
   await vi.waitFor(() => expect(root.textContent).toContain('上次同步 '), { timeout: 5000 })
   expect(root.textContent).toContain('清单一40')
   expect(root.textContent).not.toContain('待核实')
-  expect(new Set(batches).size).toBe(2)
 })
 it('同步缺少详情时仅在任务状态旁提示，仍可领取和忽略，打开预览只重读当前任务', async () => {
   const m = setup({ listing: 'empty-fields', task: { version: '1' } })
@@ -354,6 +362,7 @@ it('同步缺少详情时仅在任务状态旁提示，仍可领取和忽略，�
   m.fixture().get(T)!.version = '2'
   m.inspect.beforeGet = () => { throw new Error('network timeout') }
   await m.page('list', { client: true, refresh: true })
+  await m.plugin.schedule('sync')
   const root = await mount((method, args) => m.page(method, args))
   await settled(root)
   const list = await area(root, 'inbox-list')
@@ -418,18 +427,14 @@ it('多批未赋值任务首批可领取，整页无核实按钮，已有会话�
     made.fixture().set(id, makeTask({ version: '42' }))
     made.detailFieldsOmitted.add(id)
   }
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
-  const root = await mount(async (method, args) => {
-    if (method === 'list' && args?.nextBatch) await gate
-    return made.page(method, args)
-  })
+  const root = await mount((method, args) => made.page(method, args))
   await press(root, '立即刷新')
-  try {
-    await vi.waitFor(() => expect(root.textContent).toContain('正在首次同步'), { timeout: 6000 })
-    await vi.waitFor(() => expect(root.textContent).toContain('待领取'), { timeout: 6000 })
-    expect(root.textContent).not.toMatch(/核实并领取|查看状态/)
-  } finally { release() }
+  await shows(root, '正在首次同步')
+  await background(root, made)
+  await vi.waitFor(() => expect(root.textContent).toContain('待领取'), { timeout: 6000 })
+  expect(root.textContent).not.toMatch(/核实并领取|查看状态/)
+  await background(root, made)
+  await background(root, made)
   await vi.waitFor(() => expect(root.textContent).toContain('上次同步 '), { timeout: 8000 })
   const buttons = [...root.walk()].filter(n => n.tag === 'button')
   expect(buttons.filter(n => n.textContent === '领取')).toHaveLength(39)
@@ -462,6 +467,8 @@ it.each(['未配置', '未挂载'])('40 条任务字段%s，只按清单提示�
   for (let i = 1; i < 40; i++) made.fixture().set('77777777-2222-4333-8444-' + String(i).padStart(12, '0'), makeTask({ version: '42', field: false }))
   const root = await mount((method, args) => made.page(method, args))
   await press(root, '立即刷新')
+  await shows(root, '正在首次同步')
+  for (let i = 0; i < 3; i++) await background(root, made)
   const count = (text: string) => [...root.walk()].filter(n => n.tag === 'button' && n.textContent === text).length
   await vi.waitFor(() => expect(count('领取')).toBe(40), { timeout: 8000 })
   expect(count('忽略')).toBe(40)
@@ -514,6 +521,8 @@ it('省略值关联超时后，在任务行核实并复用原会话，不重复�
   agree()
   await press(root, '重试领取')
   await vi.waitFor(() => expect(made.fixture().get(T)?.session).toContain('new-1'))
+  await vi.waitFor(() => expect([...root.walk()].some(node => node.tag === 'dialog' && node.open)).toBe(false))
+  await settled(root)
   expect(made.plugin.calls.filter(c => c.method === 'conversations.create')).toHaveLength(1)
   expect(made.calls.filter(c => c.cmd === 'task tasks patch')).toHaveLength(2)
 })
@@ -1185,4 +1194,85 @@ it.each([false, true])('重绘预览时焦点留在主任务的会话入口（�
   await shows(root, '复制链接')
   const host = await connect.mock.results.at(-1)!.value
   expect(host.open).toHaveBeenCalledExactlyOnceWith('https://antumi.top/open/?lk_jump_to_browser=true#' + parent)
+})
+
+function captureDirectoryPolls() {
+  const queued: (() => void)[] = []
+  const original = globalThis.setTimeout
+  vi.stubGlobal('setTimeout', (fn: () => void, ms: number, ...args: unknown[]) => {
+    if (ms === 15000) return queued.push(fn)
+    return Reflect.apply(original, globalThis, [fn, ms, ...args])
+  })
+  return queued
+}
+
+it('清单续读中关闭再打开设置，后台完成后自动合并目录且可保存当前编辑', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  m.catalog.get('fixture')![0]!.name = '更新后的目录'
+  const root = await mount(m.page)
+  const timers = captureDirectoryPolls()
+  await press(root, '设置')
+  await press(root, '清单与目录')
+  await press(root, '刷新清单与项目')
+  await shows(root, '正在后台更新')
+  await press(root, '取消')
+  await press(root, '设置')
+  await press(root, '清单与目录')
+  const control = await getControl(root, '项目目录')
+  control.value = ''
+  control.onchange?.()
+  expect(timers).toHaveLength(2)
+  for (const timer of timers.splice(0)) timer()
+  await vi.waitFor(() => expect(timers).toHaveLength(1))
+  expect(await getControl(root, '项目目录')).toBe(control)
+  await m.plugin.schedule('sync')
+  timers.shift()!()
+  await shows(root, '已刷新清单与项目')
+  await shows(root, '更新后的目录')
+  expect((await getControl(root, '项目目录')).value).toBe('')
+  await press(root, '保存并使用此档案')
+  await shows(root, '已保存设置')
+  expect(m.local.get('v4:account:fixture')).toMatchObject({ lists: [expect.objectContaining({ name: '更新后的目录', path: null }), expect.anything(), expect.anything()] })
+})
+
+it('清单续读与展开分组各自排队，分组轮询先返回仍可保存草稿', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  m.catalog.get('fixture')![0]!.groups.push({ guid: 'G4', name: '四' }, { guid: 'G5', name: '五' })
+  const root = await mount(m.page)
+  const timers = captureDirectoryPolls()
+  await press(root, '设置')
+  await press(root, '清单与目录')
+  await press(root, '刷新清单与项目')
+  await shows(root, '正在后台更新')
+  const control = await getControl(root, '项目目录')
+  control.value = ''
+  control.onchange?.()
+  await press(root, '清单一')
+  await vi.waitFor(() => expect(timers).toHaveLength(2))
+  await m.plugin.schedule('sync')
+  await m.plugin.schedule('sync')
+  timers.pop()!()
+  await shows(root, '五')
+  timers.pop()!()
+  await shows(root, '已刷新清单与项目')
+  expect((await getControl(root, '项目目录')).value).toBe('')
+  await press(root, '保存并使用此档案')
+  await shows(root, '已保存设置')
+})
+
+it('清单续读权限失败保留旧清单，不误报刷新成功', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  const root = await mount(m.page)
+  const timers = captureDirectoryPolls()
+  await press(root, '设置')
+  await press(root, '清单与目录')
+  await press(root, '刷新清单与项目')
+  await shows(root, '正在后台更新')
+  m.limits.push({ cmd: 'task tasklists list', remaining: 1, error: new Error('HTTP 403') })
+  await m.plugin.schedule('sync')
+  timers.shift()!()
+  await shows(root, '没有读取权限')
+  expect(root.textContent).not.toContain('已刷新清单与项目')
+  expect(root.textContent).toContain('清单一')
+  expect((await getButton(root, '保存并使用此档案')).disabled).toBe(false)
 })

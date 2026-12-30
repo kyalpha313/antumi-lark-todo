@@ -45,7 +45,12 @@ export async function readLegacy(file = CONFIG): Promise<Legacy | null> {
 export function reason(output: string): string {
   try {
     const error = (JSON.parse(output.slice(output.indexOf('{'))) as Json).error
-    if (error?.message) return String(error.message).slice(0, 400)
+    if (error?.message) {
+      const code = Number(error.status ?? error.status_code ?? error.code)
+      const prefix = [401, 403, 404].includes(code) || code >= 500 && code <= 599 ? 'HTTP ' + code + ' ' :
+        Number(error.code) === 1470500 ? '1470500 ' : ''
+      return prefix + String(error.message).slice(0, 400)
+    }
   } catch { /* 非 JSON 输出 */ }
   return output.trim().slice(-400)
 }

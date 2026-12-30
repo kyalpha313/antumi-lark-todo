@@ -1,3 +1,5 @@
+import { readWindow } from './read-window.js'
+import { pendingDiscovery, resultKey, type Receipt } from './discovery.js'
 import { pushPageBadge } from './page-badge.js'
 import { PluginError, PluginHostError, type PluginPages, type PluginPageContext } from '@antumi/plugin-sdk'
 import { agentCatalog } from './agents.js'
@@ -5,7 +7,7 @@ import { BudgetError, withBudget } from './budget.js'
 import { assertView, boardRead, boardSnapshot, familyRead, familySnapshot, invalidateViews, listError, VIEW_CHANGED } from './reads.js'
 import { coolingOff, OperationGuardError, regulatedLark, type Transport } from './rate.js'
 import { serial, storage } from './storage.js'
-import { activeAccount, assertLegacySource, checkSaved, profileName, refreshLists, savedAccount, saveSettings, scope, settingsView, storeAccount, writeAccess } from './config.js'
+import { activeAccount, assertLegacySource, checkDraftRevision, checkSaved, profileName, refreshLists, savedAccount, saveSettings, scope, settingsView, storeAccount, writeAccess } from './config.js'
 import type { LegacyReader } from './config.js'
 import { readLegacy, runLark, type Lark } from './lark.js'
 import type { Account, Board, BoardReply, Membership, Mode } from './row.js'
@@ -146,9 +148,13 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       let { account, service } = await open(args, context)
       const client = args.client === true
       const manual = client && !account.legacySource && args.refresh === true && args.snapshot !== true
-      const step = manual ? await syncActive(context, lark, transport, profiles, {
+      if (client && account.legacySource && args.refresh === true) {
+        const limited = readWindow(lark, 2)
+        service = work(context, account, limited.read, transport, profileGuard(context, account, profiles))
+      }
+      if (manual) await syncActive(context, lark, transport, profiles, {
         profile: account.profile, step: typeof args.nextBatch === 'string' ? args.nextBatch : undefined
-      }) : undefined
+      })
       if (manual) ({ account, service } = await open(args, context))
       const signature = viewScope(context, account)
       const visibility = signature
@@ -190,7 +196,7 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       await validateRead(context, account, signature)
       const lists = client ? board.lists.filter(list => !list.hidden && !list.missing) : board.lists
       return { ...board, lists, visibility, rows, writeAccess: writeAccess(context, account),
-        ...(client ? { dataVersion, sync: info, nextBatch: account.legacySource ? board.nextBatch : step } : {}) }
+        ...(client ? { dataVersion, sync: info, nextBatch: undefined } : {}) }
     },
     async sessions(params, context) {
       const args = values(params)
@@ -256,9 +262,29 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const args = values(params)
       const account = await edit(args, context)
       if (Object.hasOwn(args, 'legacySource')) assertLegacySource(args.legacySource ?? undefined, account)
-      if (args.revision !== undefined && args.revision !== account.revision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+      if (args.revision !== undefined) checkDraftRevision(context, account, args.revision)
+      const signature = viewScope(context, account)
+      const group = typeof args.groupOf === 'string' ? args.groupOf : undefined
+      if (args.poll === true) return serial(context, scope(account.profile), async () => {
+        const view = await settingsView(context, legacy, account.profile, false, base =>
+          verifyProfileSelection(context, base, args.profileIdentity, profiles))
+        assertLegacySource(account.legacySource, view.account)
+        checkDraftRevision(context, view.account, args.revision)
+        const identity = await verifyProfileSelection(context, view.account, args.profileIdentity, profiles)
+        const pending = pendingDiscovery(context, account.profile, group)
+        const result = pending ?? storage(context).get(resultKey(account.profile, group)) as Receipt | undefined
+        if (!result?.id || (args.discoveryId !== undefined && args.discoveryId !== result.id) ||
+            result.identity !== identity || result.source !== view.account.legacySource)
+          throw new PluginError('刷新任务已被替换，已保留当前草稿。')
+        if ('error' in result && result.error) throw new PluginError(result.error)
+        return { ...view.account, discovering: !!pending, ...(pending ? { discoveryId: pending.id } : {}) }
+      })
       return refreshLists(context, account, lark, transport, account.revision,
-        (current) => verifyProfileSelection(context, current, args.profileIdentity, profiles), args.profileIdentity)
+        (current) => verifyProfileSelection(context, current, args.profileIdentity, profiles), args.profileIdentity,
+        typeof args.groupOf === 'string' ? args.groupOf : undefined).catch(error => {
+          pauseIfUnauthorized(context, account, signature, error)
+          throw error
+        })
     },
     async save_settings(params, context) {
       const args = values(params)

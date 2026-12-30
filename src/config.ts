@@ -3,9 +3,9 @@ import { agentCatalog, chooseAgent } from './agents.js'
 import { PluginError, type PluginCallFields } from '@antumi/plugin-sdk'
 import path from 'node:path'
 import { readLegacy, validLegacy, type Legacy, type Lark } from './lark.js'
-import { taskApi } from './todos.js'
+import { advance, discoveryKey, discoveryPrefix, failDiscovery, pendingDiscovery, resultKey, type Discovery, type Receipt } from './discovery.js'
 import { serial, storage } from './storage.js'
-import { regulatedLark, type Transport } from './rate.js'
+import { coolingOff, type Transport } from './rate.js'
 import { MAX_GUIDE } from './guides.js'
 import { defaults, readPreferences } from './preferences.js'
 import { accessMessage, LEGACY_SOURCE_CHANGED, WRITE_ACCESS, type WriteAccess } from './access.js'
@@ -167,7 +167,12 @@ export async function settingsView(context: Context, legacyReader: LegacyReader,
   const base = saved ?? (legacy?.profile === selected ? legacy : blank(selected))
   const account = selected && !saved && preview !== false
     ? withPreviewCatalog(local, base, await preview?.(base)) : base
-  return { active: current, profiles, account, projects: knownProjects,
+  const discoveries = selected ? local.keys(discoveryPrefix(selected)).flatMap(key => {
+    const job = local.get(key) as Discovery | undefined
+    return job && job.source === account.legacySource && job.identity === account.profileIdentity
+      ? [{ id: job.id, groupOf: job.groupOf }] : []
+  }) : []
+  return { active: current, profiles, account, projects: knownProjects, ...(discoveries.length ? { discoveries } : {}),
     legacy: legacy && !storedAccount(local, legacy.profile) ? legacy : null, legacyProblem,
     preferencesProblem: parsed?.invalid.length ? '部分偏好无效，受影响的自动操作已关闭。请核对「工作方式」后保存此档案设置。' : '',
     archiveProblem: String(local.get(scope(selected) + 'archive-progress') ?? ''),
@@ -178,6 +183,19 @@ export function assertLegacySource(expected: unknown, current: Account | undefin
   if (expected !== current?.legacySource) throw new PluginError(LEGACY_SOURCE_CHANGED)
 }
 
+// Only catalog commits between these revisions are safe to merge by stable ID.
+// An explicit save or field change always breaks the chain.
+const spanKey = (profile: string) => scope(profile) + 'directory-span'
+function catalogFloor(context: Context, account: Account) {
+  const span = storage(context).get(spanKey(account.profile)) as { from: number; revision: number } | undefined
+  return span?.revision === account.revision ? span.from : account.revision
+}
+export function checkDraftRevision(context: Context, account: Account, revision: unknown) {
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) ||
+      revision > account.revision || revision < catalogFloor(context, account))
+    throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+}
+
 export async function saveSettings(context: Context, original: Account, draft: Account, knownProjects: string[], legacyReader: LegacyReader, confirmLegacyImport: boolean,
     validate: { profile?: (account: Account) => Promise<string | undefined>; numberField?: (account: Account, list: string, id: string) => Promise<void> } = {}): Promise<Account> {
   const profile = profileName(draft.profile)
@@ -185,7 +203,8 @@ export async function saveSettings(context: Context, original: Account, draft: A
     const local = storage(context)
     const stored = await savedAccount(context, profile)
     const base = stored ?? original
-    if (draft.revision !== base.revision || (stored && draft.legacySource) || (!stored && draft.revision > 0))
+    checkDraftRevision(context, base, draft.revision)
+    if ((stored && draft.legacySource) || (!stored && draft.revision > 0))
       throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
     if (confirmLegacyImport === true && !draft.legacySource) throw new PluginError(LEGACY_SOURCE_CHANGED)
     assertLegacySource(draft.legacySource, base)
@@ -248,6 +267,13 @@ export async function saveSettings(context: Context, original: Account, draft: A
     local.setMany([[configKey(profile), account], [ACTIVE, profile],
       ...(!stored || local.get(ACTIVE) !== profile || identity !== stored.profileIdentity || visibleIds(stored) !== visibleIds(account)
         ? changedRange(account) : []), ...(!stored && current.legacy ? [[LEGACY_IMPORTED, profile] as const] : [])])
+    for (const key of local.keys(discoveryPrefix(profile))) {
+      const job = local.get(key) as Discovery | undefined
+      if (!job || job.source !== current.legacySource || job.identity !== identity) continue
+      delete job.source
+      job.revision = account.revision
+      local.set(key, job)
+    }
     return account
   })
 }
@@ -272,39 +298,84 @@ export function mergeLists(previous: Directory[], live: LiveList[]): Directory[]
 
 const refreshing = new Map<string, Promise<Account>>()
 export function refreshLists(context: Context, account: Account, lark: Lark, transport: Transport, expectedRevision: number,
-    verify: (current: Account) => Promise<string | undefined>, selectedIdentity?: unknown): Promise<Account> {
-  const key = JSON.stringify([context.dataDir, account.profile, account.legacySource, expectedRevision, selectedIdentity])
+    verify: (current: Account) => Promise<string | undefined>, selectedIdentity?: unknown, groupOf?: string, backgroundId?: string): Promise<Account & { discovering?: boolean; discoveryId?: string }> {
+  const key = JSON.stringify([context.dataDir, account.profile, account.legacySource, expectedRevision, selectedIdentity, groupOf, backgroundId])
   const existing = refreshing.get(key)
   if (existing) return existing
   const pending = serial(context, `${scope(account.profile)}catalog`, async () => {
     const cache = storage(context)
     const saved = await savedAccount(context, account.profile)
     const current = saved ?? account
-    if (current.revision !== expectedRevision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+    checkDraftRevision(context, current, expectedRevision)
+    const revision = current.revision
     assertLegacySource(account.legacySource, current)
-    const identity = await verify(current)
-    const checkedKey = `${scope(account.profile)}catalog-checked`
-    const previous = cache.get(checkedKey) as { at: number; revision: number; source?: string; identity?: string } | undefined
-    if (previous?.revision === current.revision && previous.source === current.legacySource && previous.identity === identity && Date.now() - previous.at < 2500)
-      return saved ?? withPreviewCatalog(cache, current, identity)
-    const live = await taskApi(transport(context, account.profile, lark), account.profile, context.signal).catalog()
-    return serial(context, scope(account.profile), async () => {
-      const local = storage(context)
-      const saved = storedAccount(local, account.profile)
-      const current = saved ? { ...saved, prefs: readPreferences(saved.prefs).prefs } : account
-      if (current.revision !== expectedRevision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
-      assertLegacySource(account.legacySource, current)
-      if (identity && await verify(current) !== identity) throw new PluginError('飞书档案身份或目录已变化。请在「连接」刷新后重新选择。')
-      const preview = saved ? current : withPreviewCatalog(local, current, identity)
-      const next = { ...preview, lists: mergeLists(preview.lists, live), revision: current.revision + (saved ? 1 : 0) }
-      const provenance = { ...(current.legacySource ? { source: current.legacySource } : {}), ...(identity ? { identity } : {}) }
-      if (saved) local.setMany([[configKey(account.profile), { ...saved, lists: next.lists, revision: next.revision }],
-        [scope(account.profile) + 'revoked', []],
-        ...(visibleIds(saved) !== visibleIds(next) || (local.get(scope(account.profile) + 'revoked') as string[] | undefined)?.length ? changedRange(next) : [])])
-      else local.set(catalogKey(account.profile), { ...provenance, lists: next.lists })
-      local.set(checkedKey, { ...provenance, at: Date.now(), revision: next.revision })
-      return next
-    })
+    const prefix = scope(account.profile)
+    const pendingKey = discoveryKey(account.profile, groupOf)
+    const pending = pendingDiscovery(context, account.profile, groupOf)
+    if (backgroundId && pending?.id !== backgroundId) return current
+    const epoch = cache.get(prefix + 'access-epoch') as string | undefined
+    let runningId = backgroundId
+    try {
+      const identity = await verify(current)
+      const preview = saved ?? withPreviewCatalog(cache, current, identity)
+      const matching = pending && pending.identity === identity && pending.source === current.legacySource
+      if (backgroundId && !matching) throw new PluginError('飞书档案身份或目录已变化。')
+      if (groupOf && !preview.lists.some(list => list.id === groupOf && !list.missing))
+        throw new PluginError('该清单不在当前目录')
+      const checkedKey = resultKey(account.profile, groupOf)
+      const previous = cache.get(checkedKey) as Receipt | undefined
+      if (!pending && !backgroundId && previous?.revision === revision && !previous.error &&
+          previous.source === current.legacySource && previous.identity === identity && Date.now() - previous.at < 2500)
+        return preview
+      const job: Discovery = matching && pending.epoch === epoch ? { ...pending, revision }
+        : { id: matching ? pending.id : randomUUID(), profile: current.profile, identity, revision,
+            source: current.legacySource, epoch, groupOf, items: [], cursors: [], failures: 0, at: Date.now() }
+      const waiting = { ...preview, discovering: true, discoveryId: job.id }
+      runningId = job.id
+      cache.set(pendingKey, job)
+      if ((matching && !backgroundId) || (job.retryAt ?? 0) > Date.now() || coolingOff(context, current.profile))
+        return waiting
+      const live = await advance(context, job, lark, transport, !!backgroundId, async () => {
+        if (epoch !== cache.get(prefix + 'access-epoch') ||
+            storedAccount(cache, account.profile)?.revision !== saved?.revision)
+          throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+        if (identity && await verify(current) !== identity)
+          throw new PluginError('飞书档案身份或目录已变化。请在「连接」刷新后重新选择。')
+      })
+      return await serial(context, scope(account.profile), async () => {
+        const local = storage(context)
+        const saved = storedAccount(local, account.profile)
+        const current = saved ? { ...saved, prefs: readPreferences(saved.prefs).prefs } : account
+        if (current.revision !== revision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+        assertLegacySource(account.legacySource, current)
+        if (await verify(current) !== identity) throw new PluginError('飞书档案身份或目录已变化。请在「连接」刷新后重新选择。')
+        const preview = saved ? current : withPreviewCatalog(local, current, identity)
+        if (epoch !== local.get(prefix + 'access-epoch')) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+        if (!live) return waiting
+        const lists = groupOf ? preview.lists.map(list => list.id !== groupOf ? list : {
+          ...list, groups: mergeCatalog(list.groups, live, (group, old) => ({ ...old, ...group, missing: false }))
+        }) : mergeCatalog(preview.lists, live, (item, old) => ({
+          path: null, hidden: preview.lists.length > 0, numberField: '', groups: [], ...old, id: item.id, name: item.name, missing: false
+        }))
+        const changed = !groupOf || JSON.stringify(lists) !== JSON.stringify(preview.lists)
+        const next = { ...preview, lists, revision: current.revision + (saved && changed ? 1 : 0) }
+        const provenance = { ...(current.legacySource ? { source: current.legacySource } : {}), ...(identity ? { identity } : {}) }
+        const changes: Parameters<typeof local.setMany>[0] = saved && changed ? [
+          [configKey(account.profile), { ...saved, lists: next.lists, revision: next.revision }],
+          [spanKey(account.profile), { from: catalogFloor(context, current), revision: next.revision }],
+          ...(!groupOf ? [[prefix + 'revoked', [] as string[]] as const] : []),
+          ...(!groupOf && (visibleIds(saved) !== visibleIds(next) || (local.get(prefix + 'revoked') as string[] | undefined)?.length) ? changedRange(next) : [])
+        ] : !saved ? [[catalogKey(account.profile), { ...provenance, lists: next.lists }]] : []
+        local.setMany([...changes, [checkedKey, { ...provenance, id: job.id, at: Date.now(), revision: next.revision }]], [pendingKey])
+        return next
+      })
+    } catch (error) {
+      const job = pendingDiscovery(context, account.profile, groupOf)
+      if (job && job.id === runningId && epoch === cache.get(prefix + 'access-epoch') &&
+          storedAccount(cache, account.profile)?.revision === saved?.revision)
+        failDiscovery(context, job, /403|权限/.test(String(error)) ? '没有读取权限，请检查清单权限。' : '后台读取未完成，已保留原清单。')
+      throw error
+    }
   })
   refreshing.set(key, pending)
   void pending.finally(() => { if (refreshing.get(key) === pending) refreshing.delete(key) }).catch(() => undefined)

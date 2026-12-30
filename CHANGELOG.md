@@ -6,6 +6,8 @@
 
 ## 已发布
 
+- [0.4.7 · 减少清单请求，自动续读并修正会话标题](docs/releases/v0.4.7.md) · [#29](https://github.com/kyalpha313/antumi-lark-todo/issues/29) · [#28](https://github.com/kyalpha313/antumi-lark-todo/issues/28) · 已有目录中新发现的清单默认隐藏。
+
 - [0.4.6 · 通过链接打开关联会话](docs/releases/v0.4.6.md) · [#26](https://github.com/kyalpha313/antumi-lark-todo/issues/26) · 需要 Antumi 桌面版 2026.12.0 或更新版本。
 
 - [0.4.5 · 自动更新会话名，保留已确认的待办状态](docs/releases/v0.4.5.md) · [#22](https://github.com/kyalpha313/antumi-lark-todo/issues/22) · [#24](https://github.com/kyalpha313/antumi-lark-todo/issues/24)

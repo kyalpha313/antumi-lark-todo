@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { rateLimit } from './rate.js'
 import type { Account, Board, Family, Settings } from './row.js'
 import { account, CHILD, makeTask, setup, T } from './test-setup.js'
@@ -75,11 +75,17 @@ describe('飞书读取节流与恢复', () => {
     const made = setup()
     const before = (await made.page<Settings>('settings')).account
     made.catalog.set('fixture', [{ guid: 'new', name: '新清单', groups: [] }])
-    made.limits.push({ cmd: 'task sections list', remaining: 20, error: new Error(raw) })
-    await expect(made.page('refresh_lists', active)).rejects.toThrow('frequency limit')
+    made.limits.push({ cmd: 'task tasklists list', remaining: 20, error: new Error(raw) })
+    await expect(made.page('refresh_lists', active)).resolves.toMatchObject({ discovering: true })
+    expect(made.calls.length).toBeLessThanOrEqual(2)
     expect((await made.page<Settings>('settings')).account.lists).toEqual(before.lists)
     made.limits.length = 0
-    expect((await made.page<Account>('refresh_lists', active)).lists).toMatchObject([{ missing: true }, { missing: true }, { missing: true }, { id: 'new', missing: false }])
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300_000)
+    try {
+      made.advance(300_000)
+      await made.plugin.schedule('sync')
+    } finally { now.mockRestore() }
+    expect((await made.page<Account>('refresh_lists', { ...active, poll: true, revision: before.revision })).lists).toMatchObject([{ missing: true }, { missing: true }, { missing: true }, { id: 'new', missing: false }])
   })
 
   it('写请求限流后不会自动重放，用户确认重试前先读取已成功的关联', async () => {

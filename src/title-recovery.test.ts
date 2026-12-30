@@ -24,10 +24,10 @@ it('完成成功但清单读取失败，后台只补标题，重复唤醒不重�
   await m.call('submit_todo', { ...selected, summary: '已交付' })
   m.limits.push({ cmd: 'task tasklists list', remaining: 1, error: new Error('Failed to list tasklist') })
   const result = await m.call('finish_todo', selected)
-  expect(result.titleProblem).toContain('后台会自动重试')
-  expect(result.titleProblem).not.toContain('Failed to list tasklist')
+  expect(result.titleProblem).toBeUndefined()
+  expect(m.calls.filter(c => c.cmd === 'task tasklists list')).toHaveLength(0)
   const count = writes(m)
-  expect(m.chats.get('c1')!.title).toBe('[待同步] 测试任务')
+  expect(m.chats.get('c1')!.title).toBe('[已完成] 测试任务')
   await sync(m)
   expect(m.chats.get('c1')!.title).toBe('[已完成] 测试任务')
   const reads = m.calls.length
@@ -161,9 +161,11 @@ it('续接超时未落库时旧确认不可重复提交，两次复核后才有�
 
 it('后台标题核验限流后保留提示，不占用冷却期，不重复完成', async () => {
   const m = await claimed()
+  await sync(m)
   finishOutside(m)
+  m.local.set(prefix + 'title-notice:c1', '后台核对')
   const before = writes(m)
-  m.limits.push({ cmd: 'task tasklists list', remaining: 1, error: new Error('HTTP 429 Too Many Requests\nRetry-After: 600') })
+  m.limits.push({ cmd: 'task tasks get', remaining: 1, error: new Error('HTTP 429 Too Many Requests\nRetry-After: 600') })
   await sync(m)
   expect(m.local.get(prefix + 'title-notice:c1')).toBeTruthy()
   const count = m.calls.length
@@ -194,7 +196,7 @@ it('后台核验途中切换档案，不回写旧会话', async () => {
   const m = await claimed()
   finishOutside(m)
   m.reply.after = async args => {
-    if (args.slice(0, 3).join(' ') === 'task tasklists list') m.local.set('v4:active', 'other')
+    if (args.slice(0, 3).join(' ') === 'task tasks get') m.local.set('v4:active', 'other')
   }
   await sync(m)
   expect(m.local.get('v4:active')).toBe('other')
@@ -231,16 +233,21 @@ it('同一档案多个会话在一轮中共享关联核验', async () => {
   const m = await claimed()
   m.fixture().set(OTHER, makeTask({ title: '另一个任务' }))
   await m.call('claim_todo', { ...selected, task: OTHER }, 'c2')
+  await sync(m)
   finishOutside(m)
   m.fixture().get(OTHER)!.completedAt = Date.now() - 1000
+  // Isolate title recovery from the detail requests of the periodic board sync.
+  m.local.set(prefix + 'title-notice:c1', '待核对')
+  m.local.set(prefix + 'title-notice:c2', '待核对')
   const before = m.calls.length
   await sync(m)
   expect(m.chats.get('c1')!.title).toMatch(/^\[已完成\]/)
   expect(m.chats.get('c2')!.title).toMatch(/^\[已完成\]/)
-  expect(m.calls.slice(before).filter(c => c.cmd === 'task tasklists list' && !c.params.page_token)).toHaveLength(1)
+  expect(m.calls.slice(before).filter(c => c.cmd === 'task tasklists list')).toHaveLength(0)
+  expect(m.calls.slice(before).filter(c => c.cmd === 'task tasks get')).toHaveLength(2)
 })
 
-const scans = (m: Fixture) => m.calls.filter(c => c.cmd === 'task tasklists list' && !c.params.page_token).length
+const scans = (m: Fixture) => m.calls.filter(c => c.cmd === 'task tasks get').length
 async function later(m: Fixture, ms: number) {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + ms)
   try { m.advance(ms); await sync(m) } finally { clock.mockRestore() }
@@ -263,10 +270,10 @@ it('手改前缀需要用户处理时跳过关联扫描，修改标题后自动�
   expect((await done()).rows[0]!.titleNotice).toBeUndefined()
 })
 
-it('清单核验持续失败时按十五分钟、三十分钟退避，成功后清除', async () => {
+it('关联详情持续失败时按十五分钟、三十分钟退避，成功后清除', async () => {
   const m = await claimed()
   finishOutside(m)
-  m.limits.push({ cmd: 'task tasklists list', remaining: 2, error: new Error('清单不可读') })
+  m.limits.push({ cmd: 'task tasks get', remaining: 2, error: new Error('清单不可读') })
   await sync(m)
   const before = scans(m)
   await later(m, 301_000)
@@ -414,7 +421,7 @@ it('主同步占用多数时间导致补查时限不足，下一次调度即补�
     m.reply.after = async args => {
       const cmd = args.slice(0, 3).join(' ')
       if (cmd === 'task tasklists tasks') clock.mockReturnValue(start + 32_000)
-      if (cmd === 'task tasklists list') {
+      if (cmd === 'task tasks get') {
         reached = true
         clock.mockReturnValue(start + 44_000)
       }
@@ -463,7 +470,7 @@ it('独占调度仍用尽补查时限时退避，避免每次唤醒都扫描', a
   const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
   try {
     m.reply.after = async args => {
-      if (args.slice(0, 3).join(' ') === 'task tasklists list') clock.mockReturnValue(start + 44_000)
+      if (args.slice(0, 3).join(' ') === 'task tasks get') clock.mockReturnValue(start + 44_000)
     }
     await sync(m)
     expect(m.local.get(prefix + 'title-retry:c1')).toMatchObject({ failures: 1 })

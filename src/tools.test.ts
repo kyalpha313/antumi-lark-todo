@@ -349,11 +349,12 @@ it('50 项在 SDK 时限内返回逐项回执，续办剩余 GUID 且不重复�
   const deferred = result.filter(({ status }: { status: string }) => status === '待继续')
   expect(deferred.length).toBeGreaterThan(0)
   expect(deferred.every(({ reason, next }: { reason: string; next: string }) => reason.includes('时限') && Boolean(next))).toBe(true)
+  const previousTitle = made.chats.get('c1')?.title
   const retry = await made.call('append_todos', { tasks: deferred.map(({ task }: { task: string }) => task), confirmed: true })
   expect(retry.filter(({ status }: { status: string }) => status !== '已处理')).toEqual([])
   expect(made.calls.filter(({ cmd }) => cmd === 'task tasks get').length).toBeLessThan(155)
   expect(made.calls.filter(({ cmd }) => cmd === 'task tasks patch')).toHaveLength(50)
-  expect(made.chats.get('c1')?.title).toBe('[待同步] 测试任务')
+  expect(made.chats.get('c1')?.title).toBe(previousTitle)
   expect((await made.call('sync_todo_title', { confirmed: true })).titleProblem).toBeNull()
   expect(made.chats.get('c1')?.title).toBe('[进行中 0/50] 测试任务')
 })
@@ -411,7 +412,7 @@ it('追加会重查上一条关联，终态与主动同步能发现未读外部�
   expect(await made.call('sync_todo_title', { confirmed: true }, id)).toMatchObject({ titleProblem: null })
 })
 
-it('不能核实已有会话完整范围时显示待同步，避免保留过期进度', async () => {
+it('清单目录暂不可用不阻塞唯一关联任务完成', async () => {
   const first = account()
   first.prefs.prefix = true
   const made = setup({ first, listing: 'complete' })
@@ -419,8 +420,9 @@ it('不能核实已有会话完整范围时显示待同步，避免保留过期�
   await made.call('claim_todo', { ...selected, confirm_field: true })
   await made.call('submit_todo', { ...selected, summary: '已验收' })
   made.catalog.set('fixture', [])
-  expect(await made.call('finish_todo', selected)).toMatchObject({ titleProblem: expect.stringContaining('关联范围待核实') })
-  expect(made.chats.get('c1')?.title).toBe('[待同步] 测试任务')
+  await made.call('finish_todo', selected)
+  expect(made.calls.some(c => c.cmd === 'task tasklists list')).toBe(false)
+  expect(made.chats.get('c1')?.title).toBe('[已完成] 测试任务')
 })
 
 
@@ -545,7 +547,7 @@ it('只复用同更新版本且清单范围一致的标题详情', async () => {
   expect(reads()).toBe(2)
 })
 
-it.each([1, 2, 3, 4, 5])('六项关联中的第 %i 个旧成员转出后，追加待同步，准确核验清除重复提示', async (victim) => {
+it.each([1, 2, 3, 4, 5])('六项关联中的第 %i 个旧成员转出后，追加时保留可信标题，准确核验清除重复提示', async (victim) => {
   const first = account(); first.prefs.prefix = true
   const made = setup({ first, listing: 'complete', pageSize: 50 })
   const tasks = Array.from({length: 7}, (_, index) => '33333333-3333-4333-8333-'+String(index).padStart(12,'0'))
@@ -557,7 +559,7 @@ it.each([1, 2, 3, 4, 5])('六项关联中的第 %i 个旧成员转出后，追�
   const start = made.calls.length
   await made.call('append_todos', { tasks: tasks.slice(-1), confirmed: true })
   expect(made.calls.length - start).toBeLessThanOrEqual(6)
-  expect(made.chats.get('c1')?.title).toBe('[待同步] 手改正文')
+  expect(made.chats.get('c1')?.title).toBe('[进行中 0/6] 手改正文')
   expect((await made.call('sync_todo_title', { confirmed: true })).titleProblem).toBeNull()
   expect(made.chats.get('c1')?.title).toBe('[进行中 0/6] 手改正文')
   expect(made.local.get(linkKey(first.profile, transferred))).toMatchObject({ id: 'c1' })
@@ -606,18 +608,18 @@ it('标题同步确认同一转出后清理记录，失败保留重试，转回�
   expect(await notice()).toBeUndefined()
 })
 
-it.each([false, true])('工具超时按是否可复用版本给出下一步（版本 %s）', async (versioned) => {
+it.each([false, true])('工具超时按版本保留进度并由后台核对（版本 %s）', async (versioned) => {
   const first = account(); first.prefs.prefix = true
   const made = setup({ first, listing: 'complete', pageSize: 50 })
   const id = (await made.claim(await made.preview())).conversation
   for (let i = 0; i < 160; i++) made.fixture().set('44444444-4444-4444-8444-' + String(i).padStart(12,'0'), makeTask({ ...(versioned ? { version:'1000' } : {}) }))
   const request = { confirmed: true }
   const firstTry = await made.call('sync_todo_title', request, id)
-  expect(firstTry.titleProblem).toContain(versioned ? '已保留本轮可按版本复用' : '请在飞书人工核对关联')
+  expect(firstTry.titleProblem).toContain(versioned ? '已保留本轮可按版本复用' : '本轮未能读完可见清单')
   const next = await made.call('sync_todo_title', request, id)
   if (versioned) expect(next.titleProblem).toBeNull()
   else {
-    expect(next.titleProblem).toContain('原样重试可能重复同样的读取')
+    expect(next.titleProblem).toContain('后台将自动核对已知关联')
     expect(next.titleProblem).not.toContain('用 sync_todo_title')
   }
 })

@@ -1,9 +1,11 @@
-import { associationInventory } from './associations.js'
-import { BudgetError, deadlineOf } from './budget.js'
+import { readWindow } from './read-window.js'
+import { holder, type Task } from './todos.js'
+import { sessionEvidence } from './view-projection.js'
+import { BudgetError, deadlineOf, requireTime } from './budget.js'
 import { checkSaved, savedAccount, scope, type Context } from './config.js'
 import type { Lark } from './lark.js'
 import { profileGuard, type ProfileReader } from './profiles.js'
-import { isLimit, type Transport } from './rate.js'
+import { coolingOff, isLimit, type Transport } from './rate.js'
 import { serial, storage } from './storage.js'
 import { pauseIfUnauthorized, syncInfo } from './sync.js'
 import { generationKey, viewScope } from './view-evidence.js'
@@ -19,7 +21,7 @@ export async function recoverTitles(context: Context, lark: Lark, transport: Tra
   const account = await savedAccount(context, profile)
   if (!account || account.prefs.prefix !== true || !account.sessionField || (!account.profileIdentity && profiles)) return
   const state = syncInfo(context, account)
-  if (state.pending || state.paused || state.retryAt || state.failures) return
+  if (state.paused || coolingOff(context, profile)) return
   const prefix = scope(profile)
   const notices = prefix + 'title-notice:'
   const ids = local.keys(notices).map(k => k.slice(notices.length)).filter(id =>
@@ -32,9 +34,10 @@ export async function recoverTitles(context: Context, lark: Lark, transport: Tra
     if (local.get('v4:active') !== profile || viewScope(context, account) !== signature ||
         local.get(generationKey(profile)) !== generation || local.get(prefix + 'sync-paused')) throw new Error('同步范围已变化')
   })
+  const reads = readWindow(lark, Infinity)
   try {
     await serial(context, prefix + 'title-recovery', async () => {
-      const service = work(context, account, lark, transport, guard)
+      const service = work(context, account, reads.read, transport, guard)
       const cursor = prefix + 'title-offset'
       const start = Number(local.get(cursor) ?? 0) % ids.length
       type Retry = { failures: number; retryAt: number; scope: string }
@@ -62,18 +65,28 @@ export async function recoverTitles(context: Context, lark: Lark, transport: Tra
       }
       local.set(cursor, (start + visited) % ids.length)
       if (!active.length) return
-      // A busy list sync can leave only a fraction of this tick. Give the
-      // inventory a fresh tick before backing off for repeated full-budget failures.
-      const inventory = await associationInventory(context, account, service.api, service.associationIds(), 'schedule')
-        .catch(error => {
-          // Rate limits have a shared Retry-After gate. Other failures back off per conversation.
-          const outOfTime = error instanceof BudgetError || context.signal.reason?.name === 'TimeoutError'
-          if (!(shortWindow && outOfTime) && !isLimit(error) && local.get(generationKey(profile)) === generation)
-            for (const id of active) if (service.titleNotice(id)) defer(id)
-          throw error
-        })
+      const details = new Map<string, Task>()
       for (const id of active) {
         if (deadlineOf(context) - Date.now() < 2500) return
+        const inventory = new Map<string, Task[]>()
+        const owned: Task[] = []
+        try {
+          for (const guid of service.titleIds(id)) {
+            requireTime(context, 2500)
+            const task = details.get(guid) ?? await service.api.get(guid)
+            requireTime(context, 2500)
+            const field = sessionEvidence(task, account.sessionField)
+            if (field === undefined || !task.completionKnown) throw new Error('任务关联不完整')
+            details.set(guid, task)
+            if (holder(field) === id) owned.push(task)
+          }
+          inventory.set(id, owned)
+        } catch (error) {
+          if (isLimit(error) || pauseIfUnauthorized(context, account, signature, error)) return
+          const outOfTime = error instanceof BudgetError || context.signal.reason?.name === 'TimeoutError'
+          if (!(shortWindow && outOfTime) && local.get(generationKey(profile)) === generation && service.titleNotice(id)) defer(id)
+          continue
+        }
         await serial(context, prefix, () => serial(context, conversationKey(id), async () => {
           await guard?.()
           const before = service.titleNotice(id)
@@ -87,5 +100,8 @@ export async function recoverTitles(context: Context, lark: Lark, transport: Tra
   } catch (error) {
     // Keep outstanding notices for the next tick, including lock contention and rate limits.
     pauseIfUnauthorized(context, account, signature, error)
+  } finally {
+    const sample = reads.stats()
+    if (sample.count) local.set(prefix + 'title-sample', { ...sample, stage: 'association' })
   }
 }

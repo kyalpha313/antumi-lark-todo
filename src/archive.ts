@@ -1,14 +1,17 @@
+import { JOB, type Discovery } from './discovery.js'
+import { viewScope } from './view-evidence.js'
+import { verifyProfileSelection } from './profiles.js'
 import { pushPageBadge } from './page-badge.js'
 import { PluginHostError, type PluginSchedules } from '@antumi/plugin-sdk'
 import { recoverTitles } from './title-recovery.js'
-import { syncActive } from './sync.js'
+import { pauseIfUnauthorized, syncActive } from './sync.js'
 import { isLimit, regulatedLark, type Transport } from './rate.js'
 import { invalidateViews } from './reads.js'
 import { serial, storage } from './storage.js'
-import { checkSaved, DAY, savedAccount, scope } from './config.js'
-import { runLark, type Lark } from './lark.js'
+import { checkSaved, DAY, refreshLists, savedAccount, scope, settingsView } from './config.js'
+import { readLegacy, runLark, type Lark } from './lark.js'
 import { archivalInventory } from './associations.js'
-import { BudgetError, requireTime, withBudget } from './budget.js'
+import { BudgetError, deadlineOf, requireTime, withBudget } from './budget.js'
 import { conversationKey, type Link, work } from './work.js'
 import { archiveEnabled, periodicNumbering } from './preferences.js'
 import { profileGuard, type ProfileReader } from './profiles.js'
@@ -19,6 +22,27 @@ export function createSchedules(lark: Lark = runLark, transport: Transport = reg
       const context = withBudget(original, 45_000)
       try {
         await syncActive(context, lark, transport, profiles)
+        if (deadlineOf(context) - Date.now() > 6000) {
+          const local = storage(context)
+          const queue = local.keys(JOB)
+          const offset = Number(local.get('v4:discovery-offset') ?? 0) % Math.max(queue.length, 1)
+          for (const key of queue.slice(offset).concat(queue.slice(0, offset))) {
+            const job = local.get(key) as Discovery | undefined
+            if (!job || (job.retryAt ?? 0) > Date.now()) continue
+            const { profile } = job
+            if (local.get(scope(profile) + 'sync-paused')) continue
+            const base = (await settingsView(context, job.source ? readLegacy : async () => null, profile, false, false)).account
+            const signature = viewScope(context, base)
+            local.set('v4:discovery-offset', queue.indexOf(key) + 1)
+            try {
+              await refreshLists(context, base, lark, transport, base.revision,
+                current => verifyProfileSelection(context, current, job.identity, profiles), job.identity, job.groupOf, job.id)
+            } catch (error) {
+              pauseIfUnauthorized(context, base, signature, error)
+            }
+            break
+          }
+        }
         await recoverTitles(context, lark, transport, profiles)
       } finally { await pushPageBadge(original) }
     },

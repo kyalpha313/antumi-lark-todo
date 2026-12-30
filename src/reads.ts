@@ -1,3 +1,4 @@
+import { WindowEnd } from './read-window.js'
 import { PluginError } from '@antumi/plugin-sdk'
 import { authFailure, RevokedList } from './list-batch.js'
 import { changes, projectRows } from './board-changes.js'
@@ -227,6 +228,12 @@ export async function boardRead(context: Context, account: Account, mode: Mode, 
       const current = await savedAccount(context, profile) ?? account
       if (current.revision !== account.revision || viewScope(context, current) !== signature) throw new PluginError(VIEW_CHANGED)
       if (error instanceof RevokedList || authFailure(error)) throw error
+      if (error instanceof WindowEnd && account.legacySource && previous?.scope === signature) {
+        // A legacy account cannot run scheduled sync before import. Keep the last
+        // completed read and its timestamp rather than marking a new one complete.
+        return { ...materialize(context, current, mode, previous),
+          stale: { message: '显示上次读取的任务，确认导入旧版设置后将继续同步。' } }
+      }
       const message = listError(error)
       const retryAt = isLimit(error) ? error.retryAt : undefined
       const progress = local.get(key + ':progress') as Snapshot | undefined
