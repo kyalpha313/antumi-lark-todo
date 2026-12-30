@@ -1208,7 +1208,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       ...briefly(task), where: positions(task), groupKnown: task.groupKnown, parent: task.parent && !flags[task.parent] ? task.parent : null,
       assignees: task.assignees, description: task.description, completedAt: task.completedAt,
       due: dueText(task.due, prefs.zone), ...displayStatus(task, record),
-      ...(record?.id === owner(task) && record?.summary ? { review: record.summary } : {}),
+      ...(record?.id === owner(task) && record?.summary && (record.stage !== '已完成' || task.completedAt) ? { review: record.summary } : {}),
       guide,
       numbers: prefs.numbering === true ? positions(task).flatMap((at) => {
         const list = directory(at)
@@ -2061,6 +2061,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       signature, account.revision, guid, snapshot(task), task.version, task.title, sessionOf(task, sessionField),
       oldTitle, newTitle, target.projects, record.updated
     ])
+    if (plan?.sent && plan.field === sessionField && plan.to !== id && owner(task) === plan.to)
+      return fail('飞书已关联上次续接的目标会话。请在该会话核对续接结果，已归档时先恢复。若会话已删除，请在飞书核对关联，插件不会自动换绑。')
     const recovering = plan?.sent && plan.to === id && plan.from === from && plan.field === sessionField && owner(task) === id
     const placement = await verify(task, recovering ? id : from)
     if (plan?.sent && !recovering) {
@@ -2106,10 +2108,14 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     await checkCurrent()
     pin(id, false)
     themeFor(id, target.title)
-    const history = local.get(historyKey(from)) as TitleHistory | undefined
-    if (!local.get(historyKey(id)) && history?.prefix && history.observed === target.title && source.title === target.title)
-      saveTitleHistory(id, { observed: target.title, prefix: history.prefix, manual: target.title.slice(history.prefix.length) })
+    inheritPrefix(from, id, source.title, target.title)
     return { task: guid, conversation: id, stage: adoptLink(verified, id, record) }
+  }
+
+  function inheritPrefix(from: string, id: string, sourceTitle: string, targetTitle: string) {
+    const history = local.get(historyKey(from)) as TitleHistory | undefined
+    if (!local.get(historyKey(id)) && history?.prefix && history.observed === targetTitle && sourceTitle === targetTitle)
+      saveTitleHistory(id, { observed: targetTitle, prefix: history.prefix, manual: targetTitle.slice(history.prefix.length) })
   }
 
   // Both resume_todo and a later owner-verified operation can observe a successful transfer.
@@ -2299,6 +2305,16 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const plan = local.get(resumeKey(task.guid)) as ResumePlan | undefined
     if (plan?.sent && plan.to === id && plan.field === sessionField && record?.id === plan.from &&
         record.stage !== '已释放' && owner(task) === id) {
+      // The field confirms the transfer. Copy only a prefix we actually wrote,
+      // and only while both conversations still have the same title.
+      if (!local.get(historyKey(id)) && local.get(historyKey(record.id))) {
+        const chats = await Promise.all([record.id, id].map(async key =>
+          (await host.call('conversations.get', { id: key })).conversation)).catch(() => undefined)
+        await checkCurrent()
+        const [source, target] = chats ?? []
+        if (source?.archived && target && !target.archived && sessionOf(task, sessionField) === target.title + '｜' + id)
+          inheritPrefix(record.id, id, source.title, target.title)
+      }
       adoptLink(task, id, record)
       return link(task.guid)
     }

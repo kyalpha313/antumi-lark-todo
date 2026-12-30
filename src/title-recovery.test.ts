@@ -362,3 +362,94 @@ it('回执丢失后改用领取工具只读回原验收记录，不重复换绑'
   expect(m.local.get(prefix + 'resume:' + T)).toBeUndefined()
   expect(writes(m)).toBe(before)
 })
+
+it.each([false, true])('续接丢回执后改用完成工具，继承已知前缀并保护后续手改（改名 %s）', async changed => {
+  const m = await claimed()
+  await m.call('submit_todo', { ...selected, summary: '已交付' })
+  const source = m.chats.get('c1')!
+  const target = m.chats.get('c2')!
+  source.archived = true
+  expect(source.title).toBe('[待验收] 测试任务')
+  target.title = source.title
+  const plan = await preview(m)
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, afterWrite: true, error: new Error('timeout') })
+  await expect(accept(m, plan.token)).rejects.toThrow('timeout')
+  const before = writes(m)
+  if (changed) target.title = '[待验收] 手改正文'
+  await m.call('finish_todo', selected, 'c2')
+  expect(target.title).toBe(changed ? '[待验收] 手改正文' : '[已完成] 测试任务')
+  expect(source.title).toBe('[待验收] 测试任务')
+  expect(writes(m)).toBe(before)
+  if (!changed) expect(m.local.get(prefix + 'title-notice:c2')).toBeUndefined()
+})
+
+it('主同步占用多数时间导致补查时限不足，下一次调度即补查', async () => {
+  const m = await claimed()
+  finishOutside(m)
+  const start = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+  let reached = false
+  try {
+    m.reply.after = async args => {
+      const cmd = args.slice(0, 3).join(' ')
+      if (cmd === 'task tasklists tasks') clock.mockReturnValue(start + 32_000)
+      if (cmd === 'task tasklists list') {
+        reached = true
+        clock.mockReturnValue(start + 44_000)
+      }
+    }
+    await sync(m)
+    expect(reached).toBe(true)
+    expect(m.local.get(prefix + 'title-notice:c1')).toBeTruthy()
+    expect(m.local.get(prefix + 'title-retry:c1')).toBeUndefined()
+    m.reply.after = async () => {}
+    clock.mockReturnValue(start + 300_000)
+    m.advance(300_000)
+    await sync(m)
+    expect(m.chats.get('c1')!.title).toBe('[已完成] 测试任务')
+  } finally { clock.mockRestore() }
+})
+
+it('完成后重新打开的任务不显示上一次验收摘要', async () => {
+  const m = await claimed()
+  await m.call('submit_todo', { ...selected, summary: '上次验收' })
+  await m.call('finish_todo', selected)
+  expect((await m.call('read_todo', { task: T })).review).toBe('上次验收')
+  m.fixture().get(T)!.completedAt = null
+  const opened = await m.call('read_todo', { task: T })
+  expect(opened.stage).toBe('进行中')
+  expect(opened.review).toBeUndefined()
+})
+
+it('上次续接已写入其他会话但未确认时给出明确提示，不改绑', async () => {
+  const m = await continued()
+  const plan = await preview(m)
+  m.limits.push({ cmd: 'task tasks patch', remaining: 1, afterWrite: true, error: new Error('timeout') })
+  await expect(accept(m, plan.token)).rejects.toThrow('timeout')
+  const before = writes(m)
+  m.chats.set('c3', { ...m.chats.get('c2')!, id: 'c3' })
+  m.chats.delete('c2')
+  await expect(m.call('resume_todo', { task: T }, 'c3')).rejects.toThrow('上次续接的目标会话')
+  expect(writes(m)).toBe(before)
+})
+
+it('独占调度仍用尽补查时限时退避，避免每次唤醒都扫描', async () => {
+  const m = await claimed()
+  await sync(m)
+  finishOutside(m)
+  m.local.set(prefix + 'title-notice:c1', '待同步')
+  const start = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+  try {
+    m.reply.after = async args => {
+      if (args.slice(0, 3).join(' ') === 'task tasklists list') clock.mockReturnValue(start + 44_000)
+    }
+    await sync(m)
+    expect(m.local.get(prefix + 'title-retry:c1')).toMatchObject({ failures: 1 })
+    const before = scans(m)
+    clock.mockReturnValue(start + 300_000)
+    m.advance(300_000)
+    await sync(m)
+    expect(scans(m)).toBe(before)
+  } finally { clock.mockRestore() }
+})

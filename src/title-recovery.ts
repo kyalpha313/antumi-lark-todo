@@ -1,5 +1,5 @@
 import { associationInventory } from './associations.js'
-import { deadlineOf } from './budget.js'
+import { BudgetError, deadlineOf } from './budget.js'
 import { checkSaved, savedAccount, scope, type Context } from './config.js'
 import type { Lark } from './lark.js'
 import { profileGuard, type ProfileReader } from './profiles.js'
@@ -15,6 +15,7 @@ export async function recoverTitles(context: Context, lark: Lark, transport: Tra
   const local = storage(context)
   const profile = local.get('v4:active')
   if (typeof profile !== 'string' || context.signal.aborted || deadlineOf(context) - Date.now() < 8000) return
+  const shortWindow = deadlineOf(context) - Date.now() < 40_000
   const account = await savedAccount(context, profile)
   if (!account || account.prefs.prefix !== true || !account.sessionField || (!account.profileIdentity && profiles)) return
   const state = syncInfo(context, account)
@@ -61,10 +62,13 @@ export async function recoverTitles(context: Context, lark: Lark, transport: Tra
       }
       local.set(cursor, (start + visited) % ids.length)
       if (!active.length) return
-      const inventory = await associationInventory(context, account, service.api, service.associationIds(), 'tool')
+      // A busy list sync can leave only a fraction of this tick. Give the
+      // inventory a fresh tick before backing off for repeated full-budget failures.
+      const inventory = await associationInventory(context, account, service.api, service.associationIds(), 'schedule')
         .catch(error => {
           // Rate limits have a shared Retry-After gate. Other failures back off per conversation.
-          if (!isLimit(error) && local.get(generationKey(profile)) === generation)
+          const outOfTime = error instanceof BudgetError || context.signal.reason?.name === 'TimeoutError'
+          if (!(shortWindow && outOfTime) && !isLimit(error) && local.get(generationKey(profile)) === generation)
             for (const id of active) if (service.titleNotice(id)) defer(id)
           throw error
         })
