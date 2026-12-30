@@ -2,21 +2,11 @@
 
 ## 未发布
 
-### 同步体验
-
-- [#24](https://github.com/kyalpha313/antumi-lark-todo/issues/24) 单条任务临时读不全时保留上次确认的进度和会话入口，仅在状态旁提示。打开预览可单独刷新。
-
 <!-- 用户可见的变化按「新功能」「改进」「修复」分组，每条说明使用效果并链接原单。发布时移入对应版本说明。 -->
 
-### 修复
-
-- [#22](https://github.com/kyalpha313/antumi-lark-todo/issues/22) 任务完成后自动更新会话名，临时失败由后台重试。移除「同步标题」按钮，仅在需要调整手改会话名时提示。接续已归档会话时，可预览并确认将单条任务关联到当前会话。已完成的任务重新打开后，续接时不再带入上一轮验收摘要。
-
-### 改进
-
-- [#22](https://github.com/kyalpha313/antumi-lark-todo/issues/22) 待办标题移到第一行，状态、分组和日期放在第二行。任务状态「待核实」改为「待同步」，领取前的核验保持不变。
-
 ## 已发布
+
+- [0.4.5 · 自动更新会话名，保留已确认的待办状态](docs/releases/v0.4.5.md) · [#22](https://github.com/kyalpha313/antumi-lark-todo/issues/22) · [#24](https://github.com/kyalpha313/antumi-lark-todo/issues/24)
 
 - [0.4.4 · 后台同步与收件箱预览](docs/releases/v0.4.4.md) · [#19](https://github.com/kyalpha313/antumi-lark-todo/issues/19) · [#20](https://github.com/kyalpha313/antumi-lark-todo/issues/20)
 
