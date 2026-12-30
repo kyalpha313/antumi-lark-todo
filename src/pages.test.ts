@@ -665,7 +665,7 @@ describe('第二轮领取复验', () => {
 })
 
 
-it('手动刷新越过成功快照并发现新关联，用户可同步标题且浏览不写飞书', async () => {
+it('手动刷新越过成功快照并发现新关联，后台自动同步标题且浏览不写飞书', async () => {
   const first = account()
   first.prefs.prefix = true
   const made = setup({ first, listing: 'complete' })
@@ -681,9 +681,9 @@ it('手动刷新越过成功快照并发现新关联，用户可同步标题且�
   ])
   expect(shared.rows).toEqual(fresh.rows)
   expect(fresh.rows).toHaveLength(2)
-  expect(fresh.rows.every(({ titleNotice }) => titleNotice?.includes('同步会话标题'))).toBe(true)
+  expect(fresh.rows.every(({ titleNotice }) => titleNotice === undefined)).toBe(true)
   expect(made.calls.filter(({ cmd }) => cmd === 'task tasks patch')).toHaveLength(1)
-  await made.page('sync_title', { ...active, task: T, conversation: won.conversation, confirm: true })
+  await made.plugin.schedule('sync')
   expect(made.chats.get(won.conversation)?.title).toBe('[进行中 0/2] 测试任务')
   expect(made.calls.filter(({ cmd }) => cmd === 'task tasks patch')).toHaveLength(1)
 })

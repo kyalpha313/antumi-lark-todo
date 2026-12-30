@@ -170,14 +170,17 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   const retryKey = (id: string) => namespace + 'title-retry:' + id
   const manualKey = (id: string) => namespace + 'title-manual:' + id
   const manualStamp = (id: string, title: string) => fingerprint([signature, title, associationIds(id).sort()])
+  // Retry diagnostics stay in the queue. Only a manual title conflict needs a task-row hint.
+  const manualConflict = (id: string) => local.get(manualKey(id)) as { stamp: string; message: string } | undefined
   const manualBlocked = (id: string, title: string) => {
-    const stamp = local.get(manualKey(id))
-    return !!stamp && stamp === manualStamp(id, title)
+    const conflict = manualConflict(id)
+    return !!conflict && conflict.stamp === manualStamp(id, title)
   }
+  const titleHint = (id: string | null | undefined) => id && prefs.prefix === true ? manualConflict(id)?.message : undefined
   const titleNotice = (id: string) => local.get(titleNoticeKey(id)) as string | undefined
   const titleClaims = (id: string) => local.get(namespace + 'title-claims:' + id) as Record<string, number | null> | undefined
   const markTitle = (id: string) => {
-    if (prefs.prefix === true && !titleNotice(id)) local.set(titleNoticeKey(id), '已发现任务关联或状态发生变化，可同步会话标题')
+    if (prefs.prefix === true && !titleNotice(id)) local.set(titleNoticeKey(id), '已发现任务关联或状态发生变化，等待后台更新会话名')
   }
   const fieldStamp = (task: Task) => {
     const field = attribute(task, sessionField)
@@ -406,7 +409,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const start = startRecord(task.guid)
     const startRetry = Boolean(start && start.id === id && start.state !== 'unknown')
     const feedback = !hidden && claimFeedback(task.guid)
-    const changed = id && prefs.prefix === true ? titleNotice(id) : undefined
+    const changed = titleHint(id)
     const result = base(task, preferred, hidden, record, retry)
     const release = !olderRead && !hidden && task.where.some(at => readable.get(at.list)) ? releaseCandidate(task) : undefined
     const statusReason = release ? '任务已更新，未读到原会话。请在飞书确认关联是否已解除。' : stage === '待核实' && preferred ? fieldProblems.get(preferred.list) : undefined
@@ -1727,8 +1730,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     }
     local.delete(pendingKey(guid))
     const errors: string[] = []
-    const rename = await syncTitle(id)
-    if (rename) errors.push(rename)
+    await syncTitle(id)
     if (autoStart) {
       const startup = await sendStart(guid, id)
       if (startup) errors.push(startup)
@@ -1858,9 +1860,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       conversation = { id: record.id, title: feedback?.title ?? record.id, waiting: false, gone: false }
     const uncertain = !row.ignored && !row.completedAt && !conversation && (retry || unresolvedWrite(guid))
     const { claimFeedback: _, titleNotice: _notice, ...base } = row
-    const title = freshOwner ?? conversation?.id
-    const notice = title && prefs.prefix === true ? titleNotice(title) ??
-      (!titleClaims(title) && conversation && stripPrefix(conversation.title) !== conversation.title ? '尚未核实此会话的完整关联，可同步会话标题' : undefined) : undefined
+    const notice = titleHint(freshOwner ?? conversation?.id)
     return { ...base, number: prefs.numbering === true ? row.number : null, claimVersion: current, claimOwner: freshOwner, claimExact: proof?.id === null || row.claimExact, conversation,
       ...(!row.completedAt && (released && row.stage !== '待核实' || freshOwner && row.stage === '待领取') ? { stage: released ? '待领取' : '进行中' } : {}), pending: Boolean(retry || feedback?.startRetry || uncertain),
       ...(uncertain ? { stage: '待核实', verified: false, claimOwner: undefined, claimExact: false,
@@ -2368,7 +2368,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         rememberTitle(task)
         return owner(task) === id ? recordFor(task) : null
       })).filter((item) => item !== null)
-      let uncertainty = unverified ? '部分关联待同步，未更新精确计数。可从任务行同步会话标题，或在原会话中用 sync_todo_title 核验。' : undefined
+      let uncertainty = unverified ? '部分关联待同步，未更新精确计数。后台会自动重试。' : undefined
       if (uncertainty) local.set(titleNoticeKey(id), uncertainty)
       if (explicit || !appending && actual.every(({ stage }) => stage === '已完成')) {
         try {
@@ -2378,7 +2378,10 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
             return recordFor(task)
           }))
         } catch (error) {
-          uncertainty = problem(error) + ' 任务操作结果已保留。'
+          const reason = problem(error)
+          uncertainty = /Failed to list tasklist/i.test(reason)
+            ? '暂时无法读取飞书清单，会话名稍后更新，后台会自动重试。'
+            : reason + ' 任务操作结果已保留。'
           local.set(titleNoticeKey(id), uncertainty)
         }
       }
@@ -2404,9 +2407,9 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       const manual = history.manual
       const proposed = phase + (manual ?? body)
       if (manual !== undefined && (proposed.length > 200 || (phase && titlePrefix(manual)) || proposed.trim() !== proposed)) {
-        const message = proposed.length > 200 ? '手动会话标题超过加前缀后的 200 字符上限，已保留。缩短标题后可同步会话标题。'
-          : '手动会话标题含有进度前缀样式或边界空格，已保留。可调整标题后再同步。'
-        local.setMany([[titleNoticeKey(id), message], [manualKey(id), manualStamp(id, conversation.title)]])
+        const message = proposed.length > 200 ? '已保留手动会话名。请缩短名称，含进度标记最多 200 字符。'
+          : '已保留手动会话名。请去掉开头的进度标记或首尾空格，后台会自动更新。'
+        local.setMany([[titleNoticeKey(id), message], [manualKey(id), { stamp: manualStamp(id, conversation.title), message }]])
         local.delete(retryKey(id))
         return message
       }
@@ -2417,7 +2420,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
         const renamed = await host.call('conversations.rename', { id, title })
         if (!renamed.ok) {
           saveTitleHistory(id, history)
-          const message = `任务状态已更新，会话改名失败：${renamed.message}。可用 sync_todo_title 单独重试改名。`
+          const message = `任务状态已更新，会话改名失败：${renamed.message}。后台会自动重试。`
           local.set(titleNoticeKey(id), message)
           return message
         }
@@ -2431,7 +2434,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
       }
       return uncertainty
     } catch (error) {
-      const message = `任务状态已更新，会话改名待核实：${problem(error)}。可用 sync_todo_title 单独重试改名。`
+      const message = `任务状态已更新，会话改名待核实：${problem(error)}。后台会自动重试。`
       local.set(titleNoticeKey(id), message)
       return message
     }

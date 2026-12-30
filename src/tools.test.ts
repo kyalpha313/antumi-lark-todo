@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { reason, taskCommand } from './lark.js'
 import type { Board } from './row.js'
 import { account, CHILD, FIELD, home, makeTask, MOVED_NUMBER, NUMBER, OTHER, second, setup, T, third } from './test-setup.js'
+import { scope } from './config.js'
 import { linkKey } from './work.js'
 
 const selected = { task: T, confirmed: true }
@@ -567,14 +568,18 @@ it.each([1, 2, 3, 4, 5])('六项关联中的第 %i 个旧成员转出后，追�
   }
 })
 
-it('标题同步确认同一转出后不再提示，失败保留重试，转回和完成状态变化再次提示', async () => {
+it('标题同步确认同一转出后清理记录，失败保留重试，转回和完成状态变化再次入队', async () => {
   const first = account(); first.prefs.prefix = true
   const made = setup({ first, listing: 'complete' })
   const id = (await made.claim(await made.preview())).conversation
   made.fixture().set(CHILD, makeTask({ title: '追加任务' }))
   await made.call('claim_todo', { task: CHILD, confirmed: true }, id)
   made.chats.get(id)!.title = '手改的主题（#42）'
-  const notice = async (refresh = true) => (await made.page<Board>('list', { refresh })).rows.find(({ guid }) => guid === T)?.titleNotice
+  const notice = async (refresh = true) => {
+    const board = await made.page<Board>('list', { refresh })
+    expect(board.rows.find(({ guid }) => guid === T)!.titleNotice).toBeUndefined()
+    return made.local.get(scope('fixture') + 'title-notice:' + id)
+  }
   const sync = () => made.page<{ problem: string | null }>('sync_title', { task: T, conversation: id, confirm: true })
   const child = made.fixture().get(CHILD)!
   child.session = '外部｜c2'

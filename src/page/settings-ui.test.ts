@@ -1001,12 +1001,31 @@ it('收件箱标题在前，待同步在第二行，不把未知当成待领取'
   expect([...root.walk()].some(n => n.tag === 'button' && n.textContent === '领取')).toBe(false)
 })
 
-it('最近完成行可补同步标题', async () => {
-  const made = setup({ listing: 'complete', task: { session: '已关联｜c1', completedAt: Date.now() - 5000 } })
-  const board = await made.page<Board>('list', { mode: 'done' })
-  const retry = vi.fn(async (_args: unknown) => ({ problem: null }))
-  const root = await mount(async (method, args) => method === 'sync_title' ? retry(args) :
-    { ...board, rows: board.rows.map(r => ({ ...r, titleNotice: '稍后再试' })) }, { mode: 'done' })
-  await press(root, '同步标题')
-  expect(retry).toHaveBeenCalledWith(expect.objectContaining({ task: T, conversation: 'c1', confirm: true }))
+it.each(['open', 'done'])('临时改名失败不在列表或预览提供同步按钮或错误提示（%s）', async mode => {
+  const first = account()
+  first.prefs.prefix = true
+  const made = setup({ first, listing: 'complete', task: { session: '已关联｜c1', completedAt: mode === 'done' ? Date.now() - 5000 : null } })
+  await made.plugin.schedule('sync')
+  made.local.set('v4:profile:fixture:title-notice:c1', '飞书操作失败：Failed to list tasklist')
+  const root = await mount((method, args) => made.page(method, args), { mode })
+  const list = await area(root, 'inbox-list')
+  await shows(list, '打开会话')
+  expect(root.textContent).not.toMatch(/同步标题|Failed to list tasklist/)
+  await press(list, '测试任务')
+  await shows(await area(root, 'reader-side'), '打开会话')
+  expect(root.textContent).not.toMatch(/同步标题|Failed to list tasklist/)
+})
+
+it('手改冲突只提示如何调整，不弹窗、不提供同步按钮', async () => {
+  const first = account()
+  first.prefs.prefix = true
+  const made = setup({ first, listing: 'complete' })
+  await made.call('claim_todo', { task: T, confirmed: true, confirm_field: true })
+  made.chats.get('c1')!.title = '[已完成] 手改'
+  await made.call('sync_todo_title', { confirmed: true })
+  await made.plugin.schedule('sync')
+  const root = await mount((method, args) => made.page(method, args))
+  await shows(root, '打开会话')
+  expect(root.textContent.match(/请去掉/g)).toHaveLength(1)
+  expect(root.textContent).not.toContain('同步标题')
 })

@@ -23,7 +23,9 @@ it('完成成功但清单读取失败，后台只补标题，重复唤醒不重�
   const m = await claimed()
   await m.call('submit_todo', { ...selected, summary: '已交付' })
   m.limits.push({ cmd: 'task tasklists list', remaining: 1, error: new Error('Failed to list tasklist') })
-  expect((await m.call('finish_todo', selected)).titleProblem).toContain('Failed to list tasklist')
+  const result = await m.call('finish_todo', selected)
+  expect(result.titleProblem).toContain('后台会自动重试')
+  expect(result.titleProblem).not.toContain('Failed to list tasklist')
   const count = writes(m)
   expect(m.chats.get('c1')!.title).toBe('[待同步] 测试任务')
   await sync(m)
@@ -35,6 +37,22 @@ it('完成成功但清单读取失败，后台只补标题，重复唤醒不重�
   expect(m.local.get(prefix + 'title-notice:c1')).toBeUndefined()
 })
 
+it('页面领取后临时改名失败不影响领取回执，后台恢复时不重复关联', async () => {
+  const first = account()
+  first.prefs.prefix = true
+  const m = setup({ first, listing: 'complete' })
+  m.reject.titleAfterCreate = '自拟主题'
+  m.reject.rename = true
+  const won = await m.claim(await m.preview())
+  expect(won.problem).toBeNull()
+  expect(won.feedback?.message).not.toContain('改名')
+  expect(m.local.get(prefix + 'title-notice:' + won.conversation)).toContain('改名失败')
+  m.reject.rename = false
+  await sync(m)
+  expect(m.chats.get(won.conversation)?.title).toBe('[进行中] 自拟主题')
+  expect(writes(m)).toBe(1)
+})
+
 it('外部完成后保留手改标题，后台重试宿主拒绝，不依赖打开页面', async () => {
   const m = await claimed()
   m.chats.get('c1')!.title = '[进行中] 手改正文'
@@ -42,7 +60,8 @@ it('外部完成后保留手改标题，后台重试宿主拒绝，不依赖打�
   m.reject.rename = true
   await sync(m)
   const done = await m.page<Board>('list', { mode: 'done', client: true, snapshot: true })
-  expect(done.rows[0]?.titleNotice).toContain('改名失败')
+  expect(done.rows[0]!.titleNotice).toBeUndefined()
+  expect(m.local.get(prefix + 'title-notice:c1')).toContain('改名失败')
   m.reject.rename = false
   const before = scans(m)
   await sync(m)
@@ -233,13 +252,15 @@ it('手改前缀需要用户处理时跳过关联扫描，修改标题后自动�
   finishOutside(m)
   await sync(m)
   const before = scans(m)
-  expect(m.local.get(prefix + 'title-notice:c1')).toContain('手动')
+  const done = () => m.page<Board>('list', { mode: 'done', client: true, snapshot: true })
+  expect((await done()).rows[0]!.titleNotice).toContain('请去掉')
   await sync(m)
   expect(scans(m)).toBe(before)
   m.chats.get('c1')!.title = '手改'
   await sync(m)
   expect(m.chats.get('c1')!.title).toBe('[已完成] 手改')
   expect(scans(m)).toBe(before + 1)
+  expect((await done()).rows[0]!.titleNotice).toBeUndefined()
 })
 
 it('清单核验持续失败时按十五分钟、三十分钟退避，成功后清除', async () => {
