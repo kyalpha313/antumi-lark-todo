@@ -1,5 +1,5 @@
 import { readWindow } from './read-window.js'
-import { pendingDiscovery } from './discovery.js'
+import { pendingDiscovery, resultKey, type Receipt } from './discovery.js'
 import { pushPageBadge } from './page-badge.js'
 import { PluginError, PluginHostError, type PluginPages, type PluginPageContext } from '@antumi/plugin-sdk'
 import { agentCatalog } from './agents.js'
@@ -7,7 +7,7 @@ import { BudgetError, withBudget } from './budget.js'
 import { assertView, boardRead, boardSnapshot, familyRead, familySnapshot, invalidateViews, listError, VIEW_CHANGED } from './reads.js'
 import { coolingOff, OperationGuardError, regulatedLark, type Transport } from './rate.js'
 import { serial, storage } from './storage.js'
-import { activeAccount, assertLegacySource, checkSaved, profileName, refreshLists, savedAccount, saveSettings, scope, settingsView, storeAccount, writeAccess } from './config.js'
+import { activeAccount, assertLegacySource, checkDraftRevision, checkSaved, profileName, refreshLists, savedAccount, saveSettings, scope, settingsView, storeAccount, writeAccess } from './config.js'
 import type { LegacyReader } from './config.js'
 import { readLegacy, runLark, type Lark } from './lark.js'
 import type { Account, Board, BoardReply, Membership, Mode } from './row.js'
@@ -262,22 +262,23 @@ export function createPages(lark: Lark = runLark, legacy: LegacyReader = readLeg
       const args = values(params)
       const account = await edit(args, context)
       if (Object.hasOwn(args, 'legacySource')) assertLegacySource(args.legacySource ?? undefined, account)
-      if (args.poll !== true && args.revision !== undefined && args.revision !== account.revision) throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
+      if (args.revision !== undefined) checkDraftRevision(context, account, args.revision)
       const signature = viewScope(context, account)
-      if (args.poll === true) {
+      const group = typeof args.groupOf === 'string' ? args.groupOf : undefined
+      if (args.poll === true) return serial(context, scope(account.profile), async () => {
         const view = await settingsView(context, legacy, account.profile, false, base =>
           verifyProfileSelection(context, base, args.profileIdentity, profiles))
+        assertLegacySource(account.legacySource, view.account)
+        checkDraftRevision(context, view.account, args.revision)
         const identity = await verifyProfileSelection(context, view.account, args.profileIdentity, profiles)
-        const pending = pendingDiscovery(context, account.profile)
-        const group = typeof args.groupOf === 'string' ? ':' + args.groupOf : ''
-        const checked = storage(context).get(scope(account.profile) + 'catalog-checked' + group) as
-          { from: number; revision: number; identity?: string } | undefined
-        if (pending && (pending.identity !== identity || pending.source !== view.account.legacySource) ||
-            args.revision !== view.account.revision && (!checked || checked.from !== args.revision ||
-              checked.revision !== view.account.revision || checked.identity !== identity))
-          throw new PluginError(accessMessage(WRITE_ACCESS.settings_changed))
-        return { ...view.account, discovering: !!pending }
-      }
+        const pending = pendingDiscovery(context, account.profile, group)
+        const result = pending ?? storage(context).get(resultKey(account.profile, group)) as Receipt | undefined
+        if (!result?.id || (args.discoveryId !== undefined && args.discoveryId !== result.id) ||
+            result.identity !== identity || result.source !== view.account.legacySource)
+          throw new PluginError('刷新任务已被替换，已保留当前草稿。')
+        if ('error' in result && result.error) throw new PluginError(result.error)
+        return { ...view.account, discovering: !!pending, ...(pending ? { discoveryId: pending.id } : {}) }
+      })
       return refreshLists(context, account, lark, transport, account.revision,
         (current) => verifyProfileSelection(context, current, args.profileIdentity, profiles), args.profileIdentity,
         typeof args.groupOf === 'string' ? args.groupOf : undefined).catch(error => {

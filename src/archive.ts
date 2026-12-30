@@ -1,4 +1,4 @@
-import { JOB, pendingDiscovery } from './discovery.js'
+import { JOB, type Discovery } from './discovery.js'
 import { viewScope } from './view-evidence.js'
 import { verifyProfileSelection } from './profiles.js'
 import { pushPageBadge } from './page-badge.js'
@@ -27,19 +27,16 @@ export function createSchedules(lark: Lark = runLark, transport: Transport = reg
           const queue = local.keys(JOB)
           const offset = Number(local.get('v4:discovery-offset') ?? 0) % Math.max(queue.length, 1)
           for (const key of queue.slice(offset).concat(queue.slice(0, offset))) {
-            const profile = decodeURIComponent(key.slice(JOB.length))
-            const job = pendingDiscovery(context, profile)
+            const job = local.get(key) as Discovery | undefined
             if (!job || (job.retryAt ?? 0) > Date.now()) continue
+            const { profile } = job
+            if (local.get(scope(profile) + 'sync-paused')) continue
             const base = (await settingsView(context, job.source ? readLegacy : async () => null, profile, false, false)).account
             const signature = viewScope(context, base)
-            if (base.revision !== job.revision || base.legacySource !== job.source || job.epoch !== local.get(scope(profile) + 'access-epoch')) {
-              local.delete(key)
-              continue
-            }
             local.set('v4:discovery-offset', queue.indexOf(key) + 1)
             try {
-              await refreshLists(context, base, lark, transport, job.revision,
-                current => verifyProfileSelection(context, current, job.identity, profiles), job.identity, job.groupOf, true)
+              await refreshLists(context, base, lark, transport, base.revision,
+                current => verifyProfileSelection(context, current, job.identity, profiles), job.identity, job.groupOf, job.id)
             } catch (error) {
               pauseIfUnauthorized(context, base, signature, error)
             }

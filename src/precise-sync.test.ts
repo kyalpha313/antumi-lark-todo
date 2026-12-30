@@ -205,3 +205,104 @@ it('另一窗口已改变可见范围，旧目录轮询不能覆盖新版本', a
   await m.plugin.schedule('sync')
   expect((m.local.get('v4:account:fixture') as Account).lists[1]?.hidden).toBe(true)
 })
+
+const target = { profile: 'fixture', revision: 0 }
+type Pending = Account & { discoveryId?: string; discovering?: boolean }
+
+it('目录续读期间展开分组，分组结果先返回仍可保留草稿保存', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  const draft = account()
+  draft.prefs.guide = '尚未保存的指引'
+  const catalog = await m.page<Pending>('refresh_lists', target)
+  const groups = await m.page<Pending>('refresh_lists', { ...target, groupOf: 'L1' })
+  expect(m.calls.filter(c => c.cmd === 'task sections list')).toHaveLength(1)
+  expect(groups.discovering).toBeFalsy()
+  await m.plugin.schedule('sync')
+  const fresh = await m.page<Pending>('refresh_lists', { ...target, poll: true, discoveryId: catalog.discoveryId })
+  expect(fresh.discovering).toBe(false)
+  expect((await m.page<Account>('save_settings', { draft })).prefs.guide).toBe('尚未保存的指引')
+})
+
+it('分组续读期间手动更新目录，两个任务的结果和进度互不串用', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  m.catalog.get('fixture')![0]!.groups.push({ guid: 'G4', name: '四' }, { guid: 'G5', name: '五' })
+  const group = await m.page<Pending>('refresh_lists', { ...target, groupOf: 'L1' })
+  const catalog = await m.page<Pending>('refresh_lists', target)
+  expect(m.calls.filter(c => c.cmd === directory)).toHaveLength(2)
+  expect(group.discoveryId).not.toEqual(catalog.discoveryId)
+  await m.plugin.schedule('sync')
+  await m.plugin.schedule('sync')
+  for (const [groupOf, discoveryId] of [['L1', group.discoveryId], [undefined, catalog.discoveryId]]) {
+    const r = await m.page<Pending>('refresh_lists', { ...target, groupOf, discoveryId, poll: true })
+    expect(r.discovering).toBe(false)
+    expect(r.lists[0]!.groups).toHaveLength(3)
+  }
+})
+
+it('目录续读被拒时轮询明确失败，未完成不能报告成功', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  const { discoveryId } = await m.page<Pending>('refresh_lists', target)
+  m.limits.push({ cmd: directory, remaining: 1, error: new Error('HTTP 403') })
+  await m.plugin.schedule('sync')
+  await expect(m.page('refresh_lists', { ...target, discoveryId, poll: true })).rejects.toThrow('权限')
+  expect(m.local.get('v4:account:fixture')).toEqual(account())
+})
+
+it('单清单失权改变范围后目录续读从首页重建，不能只删除任务', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  const { discoveryId } = await m.page<Pending>('refresh_lists', target)
+  m.limits.push({ cmd: tasks, remaining: 1, error: new Error('HTTP 403') })
+  await m.plugin.schedule('sync')
+  expect(m.calls.filter(c => c.cmd === directory && !c.params.page_token)).toHaveLength(2)
+  expect(await m.page('refresh_lists', { ...target, discoveryId, poll: true })).toMatchObject({ discovering: false, revision: 1 })
+})
+
+it('续读遇到跨页重复 ID 时自动从头重读，不能判作结束', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  const { discoveryId } = await m.page<Pending>('refresh_lists', target)
+  const list = m.catalog.get('fixture')![2]!
+  list.guid = 'L1'
+  await m.plugin.schedule('sync')
+  expect(await m.page('refresh_lists', { ...target, discoveryId, poll: true })).toMatchObject({ discovering: true })
+  list.guid = 'L3'
+  clock.mockReturnValue(now + 300000)
+  m.advance(300000)
+  await m.plugin.schedule('sync')
+  expect(await m.page('refresh_lists', { ...target, discoveryId, poll: true })).toMatchObject({ discovering: false, revision: 1 })
+})
+
+it('多次超时后手动刷新可立即续读，自动任务仍退避且连点不重复', async () => {
+  const first = account()
+  first.lists = first.lists.slice(0, 1)
+  const m = setup({ first, listing: 'complete' })
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  m.limits.push({ cmd: tasks, remaining: 3, error: new Error('ETIMEDOUT') })
+  for (let i = 0; i < 3; i++) {
+    clock.mockReturnValue(now + i * 300000)
+    m.advance(300000)
+    await m.plugin.schedule('sync')
+  }
+  const prior = m.calls.length
+  const board = await m.page<Board>('list', { client: true, snapshot: true })
+  expect(board.sync).toMatchObject({ failures: 3, canRefresh: true })
+  await m.plugin.schedule('sync')
+  expect(m.calls.length).toBe(prior)
+  await m.page('list', refresh)
+  await m.page('list', refresh)
+  expect(m.calls.length - prior).toBe(2)
+})
+
+it('旧轮询不能把后一次刷新结果当成自己的成功', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  const { discoveryId } = await m.page<Pending>('refresh_lists', target)
+  await m.plugin.schedule('sync')
+  const now = Date.now()
+  vi.spyOn(Date, 'now').mockReturnValue(now + 3000)
+  m.advance(3000)
+  const next = await m.page<Pending>('refresh_lists', { ...target, revision: 1 })
+  expect(next.discoveryId).not.toEqual(discoveryId)
+  await expect(m.page('refresh_lists', { ...target, discoveryId, poll: true })).rejects.toThrow('替换')
+})

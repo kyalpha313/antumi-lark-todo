@@ -125,7 +125,7 @@ export function storage({ dataDir }: Pick<LocalContext, 'dataDir'>) {
   }
 
   type Entries = ReadonlyArray<readonly [string, Value]>
-  function updateMany(change: (get: (key: string) => Value | undefined) => Entries) {
+  function updateMany(change: (get: (key: string) => Value | undefined) => Entries, remove: string[] = []) {
     write((db) => {
       const entries = change(key => {
         const found = db.prepare('SELECT value FROM state WHERE key = ?').get(key)
@@ -133,10 +133,14 @@ export function storage({ dataDir }: Pick<LocalContext, 'dataDir'>) {
       })
       const put = db.prepare('INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       for (const [key, value] of entries) put.run(key, JSON.stringify(value))
+      if (remove.length) {
+        const del = db.prepare('DELETE FROM state WHERE key = ?')
+        for (const key of remove) del.run(key)
+      }
     })
   }
 
-  function setMany(entries: Entries) { updateMany(() => entries) }
+  function setMany(entries: Entries, remove: string[] = []) { updateMany(() => entries, remove) }
 
   return {
     updateMany,

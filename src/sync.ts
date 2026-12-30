@@ -15,7 +15,7 @@ import { viewEvidence, viewScope } from './view-evidence.js'
 import { work } from './work.js'
 
 type State = {
-  scope: string; failures: number; clicked?: number; completed?: number; retryAt?: number; message?: string
+  scope: string; failures: number; clicked?: number; completed?: number; transientFailure?: boolean; retryAt?: number; message?: string
   run?: { mode: 'open' | 'done'; token?: string; step: string; through?: number }
 }
 const key = (profile: string) => scope(profile) + 'sync'
@@ -29,8 +29,10 @@ export function syncInfo(context: Context, account: Account): SyncInfo {
   const state = stateFor(context, account)
   const local = storage(context)
   const paused = !!local.get(scope(account.profile) + 'sync-paused')
-  const retryAt = Math.max(state.retryAt ?? 0, coolingOff(context, account.profile)?.retryAt ?? 0)
+  const limited = coolingOff(context, account.profile)
+  const retryAt = Math.max(state.retryAt ?? 0, limited?.retryAt ?? 0)
   return { pending: !!state.run || !!local.get(scope(account.profile) + 'sync-request'), failures: state.failures,
+    ...(state.transientFailure && !limited && !paused && retryAt > Date.now() ? { canRefresh: true } : {}),
     error: paused || state.failures >= 3, ...(paused ? { paused, message: '档案授权已失效，请重新核对连接。' } :
       state.message ? { message: state.message } : {}), ...(retryAt > Date.now() ? { retryAt } : {}) }
 }
@@ -113,9 +115,14 @@ export async function syncActive(context: Context, lark: Lark, transport: Transp
         // A bound identity can be checked locally even when the next round isn't due.
         await guard?.()
         if (paused) local.delete(prefix + 'sync-paused')
-        if ((state.retryAt ?? 0) > Date.now() || coolingOff(context, profile)) return
+        if (coolingOff(context, profile) || ((state.retryAt ?? 0) > Date.now() && !(manual && state.transientFailure))) return
         if (manual) {
           if (request?.step || state.clicked && entered - state.clicked < 2500) return
+          if (state.transientFailure) {
+            delete state.retryAt
+            delete state.message
+            delete state.transientFailure
+          }
           state.clicked = entered
           local.set(key(profile), state)
         }
@@ -190,7 +197,9 @@ export async function syncActive(context: Context, lark: Lark, transport: Transp
         if (slice && state.run) state.run = { ...state.run, token: slice.checkpoint(retryAt), step: randomUUID() }
         state.failures = slice?.advanced ? 0 : state.failures + 1
         state.retryAt = retryAt
+        state.transientFailure = !limit && transient(error)
         if (limit) state.message = '飞书请求已限流。'
+        else if (state.failures >= 3) state.message = '同步暂未完成，后台会继续重试。'
         else delete state.message
         local.set(key(profile), state)
       } finally {

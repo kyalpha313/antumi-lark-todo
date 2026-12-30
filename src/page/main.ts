@@ -304,7 +304,7 @@ function start(host: PageHost, root: HTMLElement): void {
     const wanted = mode
     const ifVersion = monitoring ? boards[mode]?.dataVersion : undefined
     const previous = boards[wanted]
-    const until = previous?.sync?.retryAt ?? previous?.stale?.retryAt ?? previous?.warning?.retryAt ?? 0
+    const until = previous?.sync?.canRefresh ? 0 : previous?.sync?.retryAt ?? previous?.stale?.retryAt ?? previous?.warning?.retryAt ?? 0
     if (retry && (manual || until > Date.now())) return
     if (retry) manual = true
     checking = true
@@ -1101,7 +1101,7 @@ function start(host: PageHost, root: HTMLElement): void {
       control.textContent = keys[value]
       if (value === mode) control.append(element('span', 'count', !board || board.partial ? '—' : String(visible.length)))
     })
-    const retryAt = board?.sync?.retryAt ?? board?.stale?.retryAt ?? board?.warning?.retryAt ?? 0
+    const retryAt = board?.sync?.canRefresh ? 0 : board?.sync?.retryAt ?? board?.stale?.retryAt ?? board?.warning?.retryAt ?? 0
     const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000))
     const syncing = manual
     const time = board?.syncedAt && new Date(board.syncedAt)
@@ -1209,6 +1209,7 @@ function start(host: PageHost, root: HTMLElement): void {
     let dateOpen = false
     let numberOpen = false
     const refreshing = new Set<string>()
+    const watches = new Map<string, string>()
     const fieldActions = new Set<string>()
     let manualOpen = false
     let manualName = ''
@@ -1334,6 +1335,7 @@ function start(host: PageHost, root: HTMLElement): void {
       baseline.set(account.profile, JSON.stringify(account))
       draft = !replace && previous && !changed ? previous : structuredClone(account)
       drafts.set(account.profile, draft)
+      if (!replace) for (const job of data?.discoveries ?? []) watchDiscovery(account.profile, job.groupOf, job.id)
       const identity = metadata(account.profile)?.identity
       if (identity && !identities.has(account.profile)) identities.set(account.profile, identity)
       return true
@@ -1365,30 +1367,54 @@ function start(host: PageHost, root: HTMLElement): void {
       } catch (error) { if (mine === generation) popup.status.textContent = errorText('读取失败', error) }
       finally { if (mine === generation) { selecting = false; if (popup.node.open) render() } }
     }
-    async function refreshDirectories(groupOf?: string, poll = false) {
+    function watchDiscovery(named: string, group: string | undefined, id: string) {
+      const key = JSON.stringify([named, group])
+      if (watches.get(key) === id) return
+      watches.set(key, id)
+      setTimeout(() => {
+        if (watches.get(key) !== id) return
+        watches.delete(key)
+        if (!popup.node.open || draft?.profile !== named || reloadRequired) return
+        if (refreshing.has(named) || fieldActions.has(named) || saving || selecting || loadingOptions ||
+            document.activeElement?.matches?.('textarea, input')) {
+          watchDiscovery(named, group, id)
+          return
+        }
+        void refreshDirectories(group, id)
+      }, 15000)
+    }
+    async function refreshDirectories(groupOf?: string, discoveryId?: string) {
+      const poll = !!discoveryId
+      let redraw = !poll
       if (!draft?.profile || refreshing.has(draft.profile) || fieldActions.has(draft.profile) || saving || reloadRequired || selectionProblem(draft)) return
       const currentDraft = draft
       const fromRevision = currentDraft.revision
       const named = currentDraft.profile
-      refreshing.add(named)
+      if (!poll) refreshing.add(named)
       if (!poll && !groupOf) popup.status.textContent = '正在刷新清单与项目…'
-      render()
+      if (!poll) render()
       try {
         const [result, projects] = await Promise.all([
-          host.call<Account & { discovering?: boolean }>('refresh_lists', { profile: named, groupOf, poll, revision: currentDraft.revision, legacySource: currentDraft.legacySource ?? null,
+          host.call<Account & { discovering?: boolean; discoveryId?: string }>('refresh_lists', { profile: named, groupOf, poll, discoveryId, revision: currentDraft.revision, legacySource: currentDraft.legacySource ?? null,
             ...(selectedIdentity(currentDraft) ? { profileIdentity: selectedIdentity(currentDraft) } : {}) }),
           poll || groupOf ? data?.projects : host.call<Settings>('settings', { profile: named }).then(({ projects }) => projects, () => null)
         ])
         if (!popup.node.open) return
+        if (discoveryId && (!acceptsFieldResult(currentDraft, fromRevision, drafts.get(named)) ||
+            refreshing.has(named) || fieldActions.has(named) || saving || document.activeElement?.matches?.('textarea, input'))) {
+          watchDiscovery(named, groupOf, discoveryId)
+          return
+        }
         if (projects && data) data.projects = projects
         if (result.discovering) {
-          if (draft?.profile === named) popup.status.textContent = '正在后台更新，当前清单仍可使用。'
-          setTimeout(() => {
-            if (popup.node.open && draft === currentDraft) void refreshDirectories(groupOf, true)
-          }, 15000)
+          if (!result.discoveryId) throw new Error('后台任务不可用')
+          if (!poll && draft?.profile === named) popup.status.textContent = '正在后台更新，当前清单仍可使用。'
+          watchDiscovery(named, groupOf, result.discoveryId)
           return
         }
         delete result.discovering
+        delete result.discoveryId
+        redraw = true
         const current = drafts.get(named)
         if (acceptsFieldResult(currentDraft, fromRevision, current)) {
           if (currentDraft.legacySource !== result.legacySource) throw new Error(LEGACY_SOURCE_CHANGED)
@@ -1399,15 +1425,22 @@ function start(host: PageHost, root: HTMLElement): void {
             switchTo(named, true)
             void refresh()
           }
-          if (draft?.profile === named) { draft = merged; popup.status.textContent = groupOf ? '' : projects ? '已刷新清单与项目' : '已刷新清单，项目目录未能刷新' }
+          if (draft?.profile === named) {
+            draft = merged
+            if (!groupOf) popup.status.textContent = projects ? '已刷新清单与项目' : '已刷新清单，项目目录未能刷新'
+          }
         }
       } catch (error) {
         if (draft?.profile === named) {
+          redraw = true
           reloadRequired = reason(error).includes(WRITE_ACCESS.settings_changed.message) || reason(error).includes(LEGACY_SOURCE_CHANGED)
           popup.status.textContent = errorText('清单未刷新，保留当前目录与草稿', error)
         }
       }
-      finally { refreshing.delete(named); if (popup.node.open && draft?.profile === named) render() }
+      finally {
+        if (!poll) refreshing.delete(named)
+        if (redraw && popup.node.open && draft?.profile === named) render()
+      }
     }
     async function saveDraft() {
       if (!draft?.profile || saving || selecting || loadingOptions || reloadRequired || refreshing.has(draft.profile) ||

@@ -1195,3 +1195,84 @@ it.each([false, true])('重绘预览时焦点留在主任务的会话入口（�
   const host = await connect.mock.results.at(-1)!.value
   expect(host.open).toHaveBeenCalledExactlyOnceWith('https://antumi.top/open/?lk_jump_to_browser=true#' + parent)
 })
+
+function captureDirectoryPolls() {
+  const queued: (() => void)[] = []
+  const original = globalThis.setTimeout
+  vi.stubGlobal('setTimeout', (fn: () => void, ms: number, ...args: unknown[]) => {
+    if (ms === 15000) return queued.push(fn)
+    return Reflect.apply(original, globalThis, [fn, ms, ...args])
+  })
+  return queued
+}
+
+it('清单续读中关闭再打开设置，后台完成后自动合并目录且可保存当前编辑', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  m.catalog.get('fixture')![0]!.name = '更新后的目录'
+  const root = await mount(m.page)
+  const timers = captureDirectoryPolls()
+  await press(root, '设置')
+  await press(root, '清单与目录')
+  await press(root, '刷新清单与项目')
+  await shows(root, '正在后台更新')
+  await press(root, '取消')
+  await press(root, '设置')
+  await press(root, '清单与目录')
+  const control = await getControl(root, '项目目录')
+  control.value = ''
+  control.onchange?.()
+  expect(timers).toHaveLength(2)
+  for (const timer of timers.splice(0)) timer()
+  await vi.waitFor(() => expect(timers).toHaveLength(1))
+  expect(await getControl(root, '项目目录')).toBe(control)
+  await m.plugin.schedule('sync')
+  timers.shift()!()
+  await shows(root, '已刷新清单与项目')
+  await shows(root, '更新后的目录')
+  expect((await getControl(root, '项目目录')).value).toBe('')
+  await press(root, '保存并使用此档案')
+  await shows(root, '已保存设置')
+  expect(m.local.get('v4:account:fixture')).toMatchObject({ lists: [expect.objectContaining({ name: '更新后的目录', path: null }), expect.anything(), expect.anything()] })
+})
+
+it('清单续读与展开分组各自排队，分组轮询先返回仍可保存草稿', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  m.catalog.get('fixture')![0]!.groups.push({ guid: 'G4', name: '四' }, { guid: 'G5', name: '五' })
+  const root = await mount(m.page)
+  const timers = captureDirectoryPolls()
+  await press(root, '设置')
+  await press(root, '清单与目录')
+  await press(root, '刷新清单与项目')
+  await shows(root, '正在后台更新')
+  const control = await getControl(root, '项目目录')
+  control.value = ''
+  control.onchange?.()
+  await press(root, '清单一')
+  await vi.waitFor(() => expect(timers).toHaveLength(2))
+  await m.plugin.schedule('sync')
+  await m.plugin.schedule('sync')
+  timers.pop()!()
+  await shows(root, '五')
+  timers.pop()!()
+  await shows(root, '已刷新清单与项目')
+  expect((await getControl(root, '项目目录')).value).toBe('')
+  await press(root, '保存并使用此档案')
+  await shows(root, '已保存设置')
+})
+
+it('清单续读权限失败保留旧清单，不误报刷新成功', async () => {
+  const m = setup({ listing: 'complete', pageSize: 1 })
+  const root = await mount(m.page)
+  const timers = captureDirectoryPolls()
+  await press(root, '设置')
+  await press(root, '清单与目录')
+  await press(root, '刷新清单与项目')
+  await shows(root, '正在后台更新')
+  m.limits.push({ cmd: 'task tasklists list', remaining: 1, error: new Error('HTTP 403') })
+  await m.plugin.schedule('sync')
+  timers.shift()!()
+  await shows(root, '没有读取权限')
+  expect(root.textContent).not.toContain('已刷新清单与项目')
+  expect(root.textContent).toContain('清单一')
+  expect((await getButton(root, '保存并使用此档案')).disabled).toBe(false)
+})
