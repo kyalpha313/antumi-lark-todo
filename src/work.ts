@@ -126,6 +126,8 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
 
   const link = async (guid: string) => await local.get(linkKey(profile, guid)) as Link | undefined
   const resumeKey = (guid: string) => namespace + 'resume:' + guid
+  const reviewSummary = (task: Task, record: Link) =>
+    record.stage === '已完成' && !task.completedAt ? undefined : record.summary
   const setLink = (guid: string, id: string, stage: Link['stage'], summary?: string, list?: string) => {
     const previous = local.get(linkKey(profile, guid)) as Link | undefined
     const current = { id, stage, ...(summary === undefined ? {} : { summary }),
@@ -1202,13 +1204,14 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
     const available = scoped.filter(item => !flags[item.guid])
     const children = await enrich(available, observed, item => needsDetail(item, sessionField) || Boolean(hasConflict(item)))
     const related = children.tasks.filter(item => item.parent === guid && accessibleInView(item, lists))
+    const review = record && record.id === owner(task) ? reviewSummary(task, record) : undefined
     const incomplete = !found.complete || related.length !== available.length || Boolean(children.warning)
     context.signal.throwIfAborted()
     return {
       ...briefly(task), where: positions(task), groupKnown: task.groupKnown, parent: task.parent && !flags[task.parent] ? task.parent : null,
       assignees: task.assignees, description: task.description, completedAt: task.completedAt,
       due: dueText(task.due, prefs.zone), ...displayStatus(task, record),
-      ...(record?.id === owner(task) && record?.summary && (record.stage !== '已完成' || task.completedAt) ? { review: record.summary } : {}),
+      ...(review ? { review } : {}),
       guide,
       numbers: prefs.numbering === true ? positions(task).flatMap((at) => {
         const list = directory(at)
@@ -2122,7 +2125,7 @@ export function work(context: Context, account: Account, lark: Lark, transport: 
   function adoptLink(task: Task, id: string, record: Link) {
     const guid = task.guid
     const stage = task.completedAt ? '已完成' : record.stage === '待验收' ? '待验收' : '进行中'
-    setLink(guid, id, stage, record.summary, record.list)
+    setLink(guid, id, stage, reviewSummary(task, record), record.list)
     bumpClaim(guid)
     local.delete(feedbackKey(guid))
     if (startRecord(guid)?.id === record.id) local.delete(startKey(guid))

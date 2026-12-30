@@ -453,3 +453,23 @@ it('独占调度仍用尽补查时限时退避，避免每次唤醒都扫描', a
     expect(scans(m)).toBe(before)
   } finally { clock.mockRestore() }
 })
+
+it.each([false, true])('已完成任务重开后续接不沿用旧验收摘要（丢失回执 %s）', async lost => {
+  const m = await claimed()
+  await m.call('submit_todo', { ...selected, summary: '旧验收' })
+  await m.call('finish_todo', selected)
+  m.chats.get('c1')!.archived = true
+  Object.assign(m.fixture().get(T)!, { completedAt: null, version: '102' })
+  const plan = await preview(m)
+  if (lost) {
+    m.limits.push({ cmd: 'task tasks patch', remaining: 1, afterWrite: true, error: new Error('timeout') })
+    await expect(accept(m, plan.token)).rejects.toThrow('timeout')
+    await m.call('claim_todo', selected, 'c2')
+  } else await accept(m, plan.token)
+  const reopened = await m.call('read_todo', { task: T }, 'c2')
+  expect(reopened.stage).toBe('进行中')
+  expect(reopened.review).toBeUndefined()
+  expect(m.local.get(prefix + 'link:' + T)).not.toHaveProperty('summary')
+  await m.call('submit_todo', { ...selected, summary: '本次验收' }, 'c2')
+  expect((await m.call('read_todo', { task: T }, 'c2')).review).toBe('本次验收')
+})
